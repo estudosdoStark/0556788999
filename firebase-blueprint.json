@@ -1,0 +1,205 @@
+{
+  "entities": {
+    "Tenant": {
+      "title": "Tenant",
+      "description": "Configuração pública e proprietário autorizado de uma pizzaria (estabelecimento).",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 100,
+          "description": "Nome comercial da pizzaria."
+        },
+        "slug": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 64,
+          "pattern": "^[a-z0-9-]+$",
+          "description": "Identificador amigável do estabelecimento."
+        },
+        "logoUrl": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "URL externa da logomarca da pizzaria."
+        },
+        "whatsapp": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 25,
+          "pattern": "^[0-9+()\\-\\s]+$",
+          "description": "Número do WhatsApp para recebimento de pedidos."
+        },
+        "address": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 220,
+          "description": "Endereço completo da pizzaria."
+        },
+        "openingHours": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 220,
+          "description": "Horários de funcionamento."
+        },
+        "instagram": {
+          "type": "string",
+          "maxLength": 100,
+          "description": "Perfil do Instagram (ex: @forno27pizza)."
+        },
+        "deliveryInfo": {
+          "type": "string",
+          "maxLength": 320,
+          "description": "Informações sobre entrega, retirada e área de cobertura."
+        },
+        "aboutTitle": {
+          "type": "string",
+          "maxLength": 140,
+          "description": "Título da seção sobre a pizzaria."
+        },
+        "aboutText": {
+          "type": "string",
+          "maxLength": 1500,
+          "description": "História e proposta da pizzaria."
+        },
+        "adminUid": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID do usuário no Firebase Authentication autorizado a gerenciar este estabelecimento."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Carimbo de data/hora da última atualização."
+        }
+      },
+      "required": [
+        "name",
+        "slug",
+        "whatsapp",
+        "address",
+        "openingHours",
+        "adminUid",
+        "updatedAt"
+      ]
+    },
+    "Category": {
+      "title": "Category",
+      "description": "Categoria do cardápio pertencente a um estabelecimento.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 60,
+          "description": "Nome exibido da categoria."
+        },
+        "slug": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 60,
+          "pattern": "^[a-z0-9-]+$",
+          "description": "Identificador URL-safe da categoria."
+        },
+        "order": {
+          "type": "number",
+          "description": "Ordem de exibição no cardápio."
+        },
+        "active": {
+          "type": "boolean",
+          "description": "Indica se a categoria está ativa no cardápio público."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["name", "slug", "order", "active", "createdAt", "updatedAt"]
+    },
+    "Product": {
+      "title": "Product",
+      "description": "Item do cardápio pertencente a um estabelecimento.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80,
+          "description": "Nome do produto."
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 280,
+          "description": "Descrição curta dos ingredientes ou detalhes."
+        },
+        "price": {
+          "type": "number",
+          "description": "Preço unitário em reais (BRL)."
+        },
+        "imageUrl": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "URL externa ou asset da imagem do produto."
+        },
+        "categoryId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "ID da categoria vinculada."
+        },
+        "featured": {
+          "type": "boolean",
+          "description": "Define se aparece na seção de destaques."
+        },
+        "available": {
+          "type": "boolean",
+          "description": "Define se o produto está disponível para pedido."
+        },
+        "order": {
+          "type": "number",
+          "description": "Ordem de exibição."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "name",
+        "description",
+        "price",
+        "categoryId",
+        "featured",
+        "available",
+        "order",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/tenants/{tenantId}": {
+      "schema": { "$ref": "#/entities/Tenant" },
+      "description": "Documento raiz do estabelecimento contendo configurações e UID do administrador autorizado."
+    },
+    "/tenants/{tenantId}/categories/{categoryId}": {
+      "schema": { "$ref": "#/entities/Category" },
+      "description": "Categorias do cardápio específicas do estabelecimento."
+    },
+    "/tenants/{tenantId}/products/{productId}": {
+      "schema": { "$ref": "#/entities/Product" },
+      "description": "Produtos do cardápio específicos do estabelecimento."
+    }
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "FORNO 27 — Pizzaria Artesanal",
+  "description": "Pizzaria artesanal com fermentação natural, forno a lenha e pedidos rápidos pelo WhatsApp.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
