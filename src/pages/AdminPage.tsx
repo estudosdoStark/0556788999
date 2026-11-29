@@ -38,6 +38,11 @@ import { prepareImageForUpload } from '../lib/imageUpload';
 import { formatCurrencyBRL } from '../lib/whatsapp';
 import type { Category, Product, TenantConfig } from '../types/menu';
 
+interface VariantDraft {
+  label: string;
+  price: string;
+}
+
 interface AdminPageProps {
   tenant: TenantConfig;
   categories: Category[];
@@ -80,6 +85,7 @@ export function AdminPage({
   const [prodName, setProdName] = useState('');
   const [prodDesc, setProdDesc] = useState('');
   const [prodPrice, setProdPrice] = useState('');
+  const [prodVariants, setProdVariants] = useState<VariantDraft[]>([]);
   const [prodCategory, setProdCategory] = useState('');
   const [prodImageUrl, setProdImageUrl] = useState('');
   const [prodAvailable, setProdAvailable] = useState(true);
@@ -220,6 +226,7 @@ export function AdminPage({
     setProdName('');
     setProdDesc('');
     setProdPrice('');
+    setProdVariants([]);
     setProdCategory(sortedCategories[0]?.id ?? '');
     setProdImageUrl('');
     setProdAvailable(true);
@@ -233,6 +240,11 @@ export function AdminPage({
     setProdName(product.name);
     setProdDesc(product.description);
     setProdPrice(String(product.price));
+    setProdVariants(
+      Array.isArray(product.variants)
+        ? product.variants.map((v) => ({ label: v.label, price: String(v.price) }))
+        : []
+    );
     setProdCategory(product.categoryId);
     setProdImageUrl(product.imageUrl ?? '');
     setProdAvailable(product.available);
@@ -284,14 +296,44 @@ export function AdminPage({
   const handleSaveProduct = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!authToken) return;
+
+    const cleanedVariants = prodVariants
+      .map((v) => ({
+        label: v.label.trim(),
+        price: Number(v.price.replace(',', '.')),
+      }))
+      .filter((v) => v.label.length > 0 || Number.isFinite(v.price));
+
+    for (const v of cleanedVariants) {
+      if (!v.label) {
+        notify('err', 'Preencha o nome de cada tamanho ou remova a linha vazia.');
+        return;
+      }
+      if (!Number.isFinite(v.price) || v.price < 0 || v.price > 10000) {
+        notify('err', `Informe um preço válido para "${v.label}".`);
+        return;
+      }
+    }
+
+    const parsedBasePrice = Number(prodPrice.replace(',', '.'));
+    const effectivePrice =
+      cleanedVariants.length > 0
+        ? Math.min(...cleanedVariants.map((v) => v.price))
+        : parsedBasePrice;
+
+    if (!Number.isFinite(effectivePrice) || effectivePrice < 0 || effectivePrice > 10000) {
+      notify('err', 'Informe um preço válido para o produto.');
+      return;
+    }
+
     setBusy(true);
     try {
-      const parsedPrice = Number(prodPrice.replace(',', '.'));
       await saveProduct(authToken, {
         id: editingProductId ?? undefined,
         name: prodName,
         description: prodDesc,
-        price: parsedPrice,
+        price: effectivePrice,
+        variants: cleanedVariants.length > 0 ? cleanedVariants : undefined,
         categoryId: prodCategory,
         imageUrl: prodImageUrl,
         available: prodAvailable,
@@ -729,16 +771,26 @@ export function AdminPage({
                   <div className="grid grid-cols-2 gap-3">
                     <div>
                       <label htmlFor="p-price" className="block text-xs font-semibold mb-1">
-                        Preço (R$) *
+                        {prodVariants.length > 0 ? 'Menor preço (automático)' : 'Preço (R$) *'}
                       </label>
                       <input
                         id="p-price"
                         type="text"
-                        required
-                        value={prodPrice}
+                        required={prodVariants.length === 0}
+                        disabled={prodVariants.length > 0}
+                        value={
+                          prodVariants.length > 0
+                            ? (() => {
+                                const prices = prodVariants
+                                  .map((v) => Number(v.price.replace(',', '.')))
+                                  .filter((n) => Number.isFinite(n) && n >= 0);
+                                return prices.length > 0 ? String(Math.min(...prices)) : '0';
+                              })()
+                            : prodPrice
+                        }
                         onChange={(e) => setProdPrice(e.target.value)}
                         placeholder="58.00"
-                        className="w-full px-3 py-2.5 text-sm bg-[#FAF6F0] border border-[#D9CEBE] rounded-lg tabular-nums focus:outline-none focus:border-[#C83228]"
+                        className="w-full px-3 py-2.5 text-sm bg-[#FAF6F0] border border-[#D9CEBE] rounded-lg tabular-nums disabled:opacity-60 focus:outline-none focus:border-[#C83228]"
                       />
                     </div>
 
@@ -757,6 +809,95 @@ export function AdminPage({
                       />
                     </div>
                   </div>
+                </div>
+
+                {/* SIZE / PRICE VARIANTS */}
+                <div className="p-4 bg-[#FAF6F0] border border-[#D9CEBE] rounded-xl space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <span className="block text-xs font-semibold text-[#1A1614]">
+                        Tamanhos e preços (opcional)
+                      </span>
+                      <span className="text-xs text-[#655B54]">
+                        Use se o item tiver opções como Broto, Média ou Grande.
+                      </span>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      {prodVariants.length === 0 && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setProdVariants([
+                              { label: 'Broto (25 cm)', price: prodPrice || '42' },
+                              { label: 'Grande (35 cm)', price: prodPrice || '58' },
+                            ])
+                          }
+                          className="px-2.5 py-1.5 text-xs font-semibold bg-[#F3ECE1] hover:bg-[#EAE0D0] text-[#1A1614] rounded-lg cursor-pointer"
+                        >
+                          Usar Broto / Grande
+                        </button>
+                      )}
+                      {prodVariants.length < 10 && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setProdVariants((prev) => [...prev, { label: '', price: '' }])
+                          }
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold border border-[#D9CEBE] bg-[#FFFDF9] hover:bg-[#F3ECE1] rounded-lg cursor-pointer"
+                        >
+                          <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                          <span>Adicionar tamanho</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {prodVariants.length > 0 && (
+                    <div className="space-y-2">
+                      {prodVariants.map((variant, index) => (
+                        <div key={index} className="flex items-center gap-2">
+                          <input
+                            type="text"
+                            maxLength={40}
+                            value={variant.label}
+                            onChange={(e) =>
+                              setProdVariants((prev) =>
+                                prev.map((item, i) =>
+                                  i === index ? { ...item, label: e.target.value } : item
+                                )
+                              )
+                            }
+                            placeholder="Ex.: Grande (35 cm)"
+                            className="flex-1 min-w-0 px-3 py-2 text-sm bg-[#FFFDF9] border border-[#D9CEBE] rounded-lg focus:outline-none focus:border-[#C83228]"
+                          />
+                          <input
+                            type="text"
+                            value={variant.price}
+                            onChange={(e) =>
+                              setProdVariants((prev) =>
+                                prev.map((item, i) =>
+                                  i === index ? { ...item, price: e.target.value } : item
+                                )
+                              )
+                            }
+                            placeholder="58.00"
+                            className="w-28 px-3 py-2 text-sm bg-[#FFFDF9] border border-[#D9CEBE] rounded-lg tabular-nums focus:outline-none focus:border-[#C83228]"
+                          />
+                          <button
+                            type="button"
+                            aria-label="Remover tamanho"
+                            onClick={() =>
+                              setProdVariants((prev) => prev.filter((_, i) => i !== index))
+                            }
+                            className="p-2 text-[#655B54] hover:text-[#C83228] rounded-lg cursor-pointer"
+                          >
+                            <X className="w-4 h-4" aria-hidden="true" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
 
                 <div>
@@ -951,7 +1092,11 @@ export function AdminPage({
                           {product.name}
                         </h3>
                         <p className="text-xs text-[#524942] tabular-nums">
-                          {formatCurrencyBRL(product.price)}
+                          {product.variants && product.variants.length > 0
+                            ? `A partir de ${formatCurrencyBRL(
+                                Math.min(...product.variants.map((v) => v.price))
+                              )} · ${product.variants.map((v) => v.label).join(' · ')}`
+                            : formatCurrencyBRL(product.price)}
                         </p>
                       </div>
                     </div>

@@ -73,7 +73,11 @@ export const DEMO_PRODUCTS: Omit<Product, 'createdAt' | 'updatedAt'>[] = [
     name: 'Margherita da Casa',
     description:
       'Molho de tomate pelado, mozzarella fior di latte fresca, folhas de manjericão e azeite extravirgem.',
-    price: 58,
+    price: 44,
+    variants: [
+      { label: 'Broto (25 cm)', price: 44 },
+      { label: 'Grande (35 cm)', price: 58 },
+    ],
     imageUrl: DEMO_IMAGES.margherita,
     categoryId: 'pizzas-tradicionais',
     featured: true,
@@ -85,7 +89,11 @@ export const DEMO_PRODUCTS: Omit<Product, 'createdAt' | 'updatedAt'>[] = [
     name: 'Pepperoni & Hot Honey',
     description:
       'Pepperoni artesanal curado e levemente crocante, mozzarella fresca e fio de mel picante da casa.',
-    price: 68,
+    price: 52,
+    variants: [
+      { label: 'Broto (25 cm)', price: 52 },
+      { label: 'Grande (35 cm)', price: 68 },
+    ],
     imageUrl: DEMO_IMAGES.pepperoni,
     categoryId: 'pizzas-especiais',
     featured: true,
@@ -97,7 +105,11 @@ export const DEMO_PRODUCTS: Omit<Product, 'createdAt' | 'updatedAt'>[] = [
     name: 'Burrata & Parma',
     description:
       'Burrata cremosa inteira, fatias de presunto de Parma, rúcula selvagem, tomatinhos assados e azeite.',
-    price: 79,
+    price: 62,
+    variants: [
+      { label: 'Broto (25 cm)', price: 62 },
+      { label: 'Grande (35 cm)', price: 79 },
+    ],
     imageUrl: DEMO_IMAGES.burrata,
     categoryId: 'pizzas-especiais',
     featured: true,

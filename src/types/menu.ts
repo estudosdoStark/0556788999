@@ -24,11 +24,17 @@ export interface Category {
   updatedAt?: unknown;
 }
 
+export interface ProductVariant {
+  label: string;
+  price: number;
+}
+
 export interface Product {
   id: string;
   name: string;
   description: string;
   price: number;
+  variants?: ProductVariant[];
   imageUrl?: string;
   categoryId: string;
   featured: boolean;

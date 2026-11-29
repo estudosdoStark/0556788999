@@ -14,6 +14,19 @@ interface StorefrontPageProps {
   onNavigateAdmin: () => void;
 }
 
+function getDisplayPrice(product: Product): {
+  hasVariants: boolean;
+  minPrice: number;
+  variants: Array<{ label: string; price: number }>;
+} {
+  const variants = Array.isArray(product.variants) ? product.variants : [];
+  if (variants.length === 0) {
+    return { hasVariants: false, minPrice: product.price, variants: [] };
+  }
+  const minPrice = Math.min(...variants.map((v) => v.price));
+  return { hasVariants: true, minPrice, variants };
+}
+
 export function StorefrontPage({
   tenant,
   categories,
@@ -90,6 +103,7 @@ export function StorefrontPage({
   const renderMenuRow = (product: Product) => {
     const cat = categoryById.get(product.categoryId);
     const unavailable = !product.available;
+    const priceInfo = getDisplayPrice(product);
 
     return (
       <article
@@ -122,10 +136,18 @@ export function StorefrontPage({
             )}
           </div>
 
-          <div className="pt-1">
+          <div className="pt-1 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+            {priceInfo.hasVariants && (
+              <span className="text-xs text-[#655B54]">A partir de</span>
+            )}
             <span className="font-display text-base sm:text-lg font-bold text-[#1A1614] tabular-nums">
-              {formatCurrencyBRL(product.price)}
+              {formatCurrencyBRL(priceInfo.minPrice)}
             </span>
+            {priceInfo.hasVariants && (
+              <span className="text-xs text-[#655B54] truncate">
+                · {priceInfo.variants.map((v) => v.label).join(' · ')}
+              </span>
+            )}
           </div>
         </div>
 
@@ -264,6 +286,7 @@ export function StorefrontPage({
               <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                 {featuredProducts.map((product) => {
                   const cat = categoryById.get(product.categoryId);
+                  const priceInfo = getDisplayPrice(product);
                   return (
                     <article
                       key={`feat-${product.id}`}
@@ -290,9 +313,12 @@ export function StorefrontPage({
                           </p>
                         </div>
 
-                        <div className="pt-1">
+                        <div className="pt-1 flex flex-wrap items-baseline gap-1.5">
+                          {priceInfo.hasVariants && (
+                            <span className="text-xs text-[#655B54]">A partir de</span>
+                          )}
                           <span className="font-display text-base font-bold text-[#1A1614] tabular-nums">
-                            {formatCurrencyBRL(product.price)}
+                            {formatCurrencyBRL(priceInfo.minPrice)}
                           </span>
                         </div>
                       </div>
@@ -427,14 +453,37 @@ export function StorefrontPage({
                 >
                   {previewProduct.name}
                 </h2>
-                <span className="font-display text-xl font-bold text-[#1A1614] tabular-nums shrink-0">
-                  {formatCurrencyBRL(previewProduct.price)}
-                </span>
+                {(!previewProduct.variants || previewProduct.variants.length === 0) && (
+                  <span className="font-display text-xl font-bold text-[#1A1614] tabular-nums shrink-0">
+                    {formatCurrencyBRL(previewProduct.price)}
+                  </span>
+                )}
               </div>
               {previewProduct.description && (
                 <p className="text-sm text-[#524942] leading-relaxed">
                   {previewProduct.description}
                 </p>
+              )}
+
+              {previewProduct.variants && previewProduct.variants.length > 0 && (
+                <div className="pt-2 border-t border-[#E5DDD0] space-y-2">
+                  <p className="text-xs font-semibold text-[#655B54]">
+                    Tamanhos disponíveis
+                  </p>
+                  <div className="divide-y divide-[#EFE7DA] bg-[#FAF6F0] border border-[#E5DDD0] rounded-xl">
+                    {previewProduct.variants.map((variant, idx) => (
+                      <div
+                        key={idx}
+                        className="px-3.5 py-2.5 flex items-center justify-between gap-3 text-sm"
+                      >
+                        <span className="font-medium text-[#1A1614]">{variant.label}</span>
+                        <span className="font-display font-bold text-[#C83228] tabular-nums">
+                          {formatCurrencyBRL(variant.price)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
               )}
             </div>
           </div>

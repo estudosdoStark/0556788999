@@ -285,6 +285,21 @@ function sanitizeImageUrl(raw: unknown): string {
   }
 }
 
+function sanitizeVariants(raw: unknown): Array<{ label: string; price: number }> | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const cleaned: Array<{ label: string; price: number }> = [];
+  for (const item of raw.slice(0, 10)) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as { label?: unknown; price?: unknown };
+    const label = typeof rec.label === 'string' ? rec.label.trim().slice(0, 40) : '';
+    const price = Number(rec.price);
+    if (label.length >= 1 && Number.isFinite(price) && price >= 0 && price <= 10000) {
+      cleaned.push({ label, price: Number(price.toFixed(2)) });
+    }
+  }
+  return cleaned.length > 0 ? cleaned : undefined;
+}
+
 function jsonResponse(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data), {
     status,
@@ -499,7 +514,11 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     const name = typeof body.name === 'string' ? body.name.trim().slice(0, 80) : '';
     const description =
       typeof body.description === 'string' ? body.description.trim().slice(0, 280) : '';
-    const price = Number(body.price);
+    const rawPrice = Number(body.price);
+    const variants = sanitizeVariants(body.variants);
+    const price = variants
+      ? Math.min(...variants.map((v) => v.price))
+      : rawPrice;
     const categoryId = typeof body.categoryId === 'string' ? body.categoryId.trim() : '';
     const imageUrl = sanitizeImageUrl(body.imageUrl);
     const featured = Boolean(body.featured);
@@ -530,6 +549,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         name,
         description,
         price: Number(price.toFixed(2)),
+        variants,
         imageUrl,
         categoryId,
         featured,
@@ -543,6 +563,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         name,
         description,
         price: Number(price.toFixed(2)),
+        variants,
         imageUrl,
         categoryId,
         featured,

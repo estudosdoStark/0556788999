@@ -1,4 +1,4 @@
-import type { Category, Product, TenantConfig } from '../types/menu';
+import type { Category, Product, ProductVariant, TenantConfig } from '../types/menu';
 
 export interface MenuPayload {
   tenant: TenantConfig;
@@ -113,6 +113,7 @@ export function saveProduct(
     name: string;
     description: string;
     price: number;
+    variants?: ProductVariant[];
     categoryId: string;
     imageUrl?: string;
     available: boolean;
