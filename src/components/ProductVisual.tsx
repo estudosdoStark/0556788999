@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { CupSoda, Flame, Layers, UtensilsCrossed } from 'lucide-react';
 
 interface ProductVisualProps {
@@ -19,6 +19,10 @@ export function ProductVisual({
   className = '',
 }: ProductVisualProps) {
   const [hasError, setHasError] = useState(false);
+
+  useEffect(() => {
+    setHasError(false);
+  }, [imageUrl]);
 
   const showImage = Boolean(imageUrl && imageUrl.trim().length > 0 && !hasError);
 

@@ -9,7 +9,6 @@ export interface MenuPayload {
 
 export interface AuthStatusPayload {
   configured: boolean;
-  source: 'env' | 'claimed' | 'unclaimed';
   storageReady?: boolean;
 }
 
@@ -55,13 +54,6 @@ export function fetchMenu(): Promise<MenuPayload> {
 
 export function fetchAuthStatus(): Promise<AuthStatusPayload> {
   return requestJson<AuthStatusPayload>('/api/auth/status');
-}
-
-export function setupFirstPassword(password: string): Promise<{ token: string }> {
-  return requestJson<{ token: string }>('/api/auth/setup', {
-    method: 'POST',
-    body: JSON.stringify({ password }),
-  });
 }
 
 export function loginWithPassword(password: string): Promise<{ token: string }> {
@@ -170,6 +162,20 @@ export function restoreDemoCatalog(
   return requestJson<{ categories: Category[]; products: Product[] }>(
     '/api/admin/restore-demo',
     { method: 'POST' },
+    token
+  );
+}
+
+export function uploadImage(
+  token: string,
+  payload: { mimeType: 'image/jpeg' | 'image/png' | 'image/webp'; dataBase64: string }
+): Promise<{ url: string }> {
+  return requestJson<{ url: string }>(
+    '/api/admin/upload',
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
     token
   );
 }

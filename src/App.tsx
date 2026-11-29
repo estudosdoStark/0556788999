@@ -1,5 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { PizzaIntro } from './components/PizzaIntro';
 import {
   DEMO_CATEGORIES,
   DEMO_PRODUCTS,
@@ -14,6 +15,11 @@ const AdminPage = lazy(() =>
 
 function isAdminPath(pathname: string): boolean {
   return pathname.replace(/\/+$/, '') === '/admin';
+}
+
+function prefersReducedMotion(): boolean {
+  if (typeof window === 'undefined') return false;
+  return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 }
 
 function getFallbackMenu(): MenuPayload {
@@ -32,6 +38,11 @@ function getFallbackMenu(): MenuPayload {
 function AppContent() {
   const [routeAdmin, setRouteAdmin] = useState<boolean>(() =>
     typeof window !== 'undefined' ? isAdminPath(window.location.pathname) : false
+  );
+  const [showIntro, setShowIntro] = useState<boolean>(() =>
+    typeof window !== 'undefined'
+      ? !isAdminPath(window.location.pathname) && !prefersReducedMotion()
+      : false
   );
   const [menuState, setMenuState] = useState<MenuPayload>(() => getFallbackMenu());
   const [loading, setLoading] = useState(true);
@@ -67,10 +78,17 @@ function AppContent() {
       : `${menuState.tenant.name} — Cardápio Digital`;
   }, [routeAdmin, menuState.tenant.name]);
 
+  const handleFinishIntro = useCallback(() => {
+    setShowIntro(false);
+  }, []);
+
   const navigate = (toAdmin: boolean) => {
     const nextPath = toAdmin ? '/admin' : '/';
     if (window.location.pathname !== nextPath) {
       window.history.pushState({}, '', nextPath);
+    }
+    if (toAdmin) {
+      setShowIntro(false);
     }
     setRouteAdmin(toAdmin);
     window.scrollTo({ top: 0, behavior: 'auto' });
@@ -100,13 +118,18 @@ function AppContent() {
   }
 
   return (
-    <StorefrontPage
-      tenant={menuState.tenant}
-      categories={menuState.categories}
-      products={menuState.products}
-      loading={loading}
-      onNavigateAdmin={() => navigate(true)}
-    />
+    <>
+      {showIntro && (
+        <PizzaIntro restaurantName={menuState.tenant.name} onComplete={handleFinishIntro} />
+      )}
+      <StorefrontPage
+        tenant={menuState.tenant}
+        categories={menuState.categories}
+        products={menuState.products}
+        loading={loading}
+        onNavigateAdmin={() => navigate(true)}
+      />
+    </>
   );
 }
 

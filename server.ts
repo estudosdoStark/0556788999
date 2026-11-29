@@ -14,7 +14,6 @@ interface StoredTenantRecord {
   tenant: TenantConfig;
   categories: Category[];
   products: Product[];
-  adminPasswordHash?: string;
   updatedAt: string;
 }
 
@@ -23,6 +22,7 @@ const RAW_TENANT_ID = (process.env.VITE_TENANT_ID || 'forno-27').trim();
 const TENANT_ID = /^[a-zA-Z0-9_-]+$/.test(RAW_TENANT_ID) ? RAW_TENANT_ID : 'forno-27';
 const DATA_DIR = path.resolve(process.cwd(), '.data');
 const DATA_FILE = path.resolve(DATA_DIR, `${TENANT_ID}.json`);
+const IMAGES_DIR = path.resolve(DATA_DIR, 'images');
 
 if (!DATA_FILE.startsWith(DATA_DIR + path.sep)) {
   throw new Error('Caminho de dados inválido.');
@@ -65,7 +65,6 @@ function readStore(): StoredTenantRecord {
       tenant: parsed.tenant || createDefaultRecord().tenant,
       categories: Array.isArray(parsed.categories) ? parsed.categories : [],
       products: Array.isArray(parsed.products) ? parsed.products : [],
-      adminPasswordHash: parsed.adminPasswordHash,
       updatedAt: parsed.updatedAt || new Date().toISOString(),
     };
   } catch {
@@ -82,20 +81,43 @@ function writeStore(record: StoredTenantRecord): void {
   fs.renameSync(tmpFile, DATA_FILE);
 }
 
-function hashPassword(password: string): string {
-  const salt = crypto.randomBytes(16).toString('hex');
-  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
-  return `scrypt:${salt}:${derived}`;
+// Rate limit failed login attempts per IP (5 attempts per 15 minutes)
+const loginAttempts = new Map<string, { count: number; resetAt: number }>();
+const MAX_LOGIN_ATTEMPTS = 5;
+const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+
+function getClientIp(req: Request): string {
+  const forwarded = req.headers['x-forwarded-for'];
+  if (typeof forwarded === 'string' && forwarded.trim()) {
+    return forwarded.split(',')[0].trim();
+  }
+  return req.ip || 'unknown';
 }
 
-function verifyStoredHash(password: string, storedHash: string): boolean {
-  const parts = storedHash.split(':');
-  if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
-  const [, salt, expectedHex] = parts;
-  const expectedBuf = Buffer.from(expectedHex, 'hex');
-  const actualBuf = crypto.scryptSync(password, salt, expectedBuf.length);
-  if (actualBuf.length !== expectedBuf.length) return false;
-  return crypto.timingSafeEqual(actualBuf, expectedBuf);
+function checkRateLimit(ip: string): { allowed: boolean; retryAfterSec?: number } {
+  const now = Date.now();
+  const entry = loginAttempts.get(ip);
+  if (!entry || entry.resetAt <= now) {
+    return { allowed: true };
+  }
+  if (entry.count >= MAX_LOGIN_ATTEMPTS) {
+    return { allowed: false, retryAfterSec: Math.ceil((entry.resetAt - now) / 1000) };
+  }
+  return { allowed: true };
+}
+
+function recordFailedLogin(ip: string): void {
+  const now = Date.now();
+  const entry = loginAttempts.get(ip);
+  if (!entry || entry.resetAt <= now) {
+    loginAttempts.set(ip, { count: 1, resetAt: now + LOGIN_WINDOW_MS });
+  } else {
+    entry.count += 1;
+  }
+}
+
+function clearFailedLogins(ip: string): void {
+  loginAttempts.delete(ip);
 }
 
 function safeCompareText(a: string, b: string): boolean {
@@ -153,11 +175,53 @@ function sanitizeSlug(input: string): string {
     .slice(0, 60);
 }
 
+const IMAGE_FILENAME_RE = /^[a-z0-9-]+\.(jpg|png|webp)$/;
+
+const MIME_TO_EXT: Record<string, { ext: 'jpg' | 'png' | 'webp'; mime: string }> = {
+  'image/jpeg': { ext: 'jpg', mime: 'image/jpeg' },
+  'image/png': { ext: 'png', mime: 'image/png' },
+  'image/webp': { ext: 'webp', mime: 'image/webp' },
+};
+
+const EXT_TO_MIME: Record<string, string> = {
+  jpg: 'image/jpeg',
+  png: 'image/png',
+  webp: 'image/webp',
+};
+
+function hasValidImageMagicBytes(buf: Buffer, mimeType: string): boolean {
+  if (mimeType === 'image/jpeg') {
+    return buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+  }
+  if (mimeType === 'image/png') {
+    return (
+      buf.length >= 8 &&
+      buf[0] === 0x89 &&
+      buf[1] === 0x50 &&
+      buf[2] === 0x4e &&
+      buf[3] === 0x47 &&
+      buf[4] === 0x0d &&
+      buf[5] === 0x0a &&
+      buf[6] === 0x1a &&
+      buf[7] === 0x0a
+    );
+  }
+  if (mimeType === 'image/webp') {
+    return (
+      buf.length >= 12 &&
+      buf.toString('ascii', 0, 4) === 'RIFF' &&
+      buf.toString('ascii', 8, 12) === 'WEBP'
+    );
+  }
+  return false;
+}
+
 function sanitizeImageUrl(raw: unknown): string {
   if (typeof raw !== 'string') return '';
   const trimmed = raw.trim().slice(0, 500);
   if (!trimmed) return '';
   if (trimmed.startsWith('/src/assets/')) return trimmed;
+  if (/^\/api\/images\/[a-z0-9-]+\.(jpg|png|webp)$/.test(trimmed)) return trimmed;
   try {
     const parsed = new URL(trimmed);
     if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
@@ -173,20 +237,19 @@ function getEnvPassword(): string {
   return (process.env.ADMIN_PASSWORD || '').trim();
 }
 
-function getAuthState(record: StoredTenantRecord): {
+function getAuthState(): {
   configured: boolean;
-  source: 'env' | 'claimed' | 'unclaimed';
 } {
-  if (getEnvPassword().length > 0) {
-    return { configured: true, source: 'env' };
-  }
-  if (record.adminPasswordHash) {
-    return { configured: true, source: 'claimed' };
-  }
-  return { configured: false, source: 'unclaimed' };
+  return { configured: getEnvPassword().length > 0 };
 }
 
 function requireAdmin(req: Request, res: Response, next: NextFunction): void {
+  if (getEnvPassword().length === 0) {
+    res.status(503).json({
+      error: 'Painel bloqueado: configure ADMIN_PASSWORD nas variáveis de ambiente.',
+    });
+    return;
+  }
   const authHeader = req.headers.authorization || '';
   const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
   if (!token || !verifyToken(token)) {
@@ -198,7 +261,26 @@ function requireAdmin(req: Request, res: Response, next: NextFunction): void {
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '256kb' }));
+  app.use(express.json({ limit: '1500kb' }));
+
+  // Public Uploaded Images
+  app.get('/api/images/:id', (req, res) => {
+    const id = typeof req.params.id === 'string' ? req.params.id.trim() : '';
+    if (!IMAGE_FILENAME_RE.test(id)) {
+      res.status(404).end();
+      return;
+    }
+    const filePath = path.resolve(IMAGES_DIR, id);
+    if (!filePath.startsWith(IMAGES_DIR + path.sep) || !fs.existsSync(filePath)) {
+      res.status(404).end();
+      return;
+    }
+    const ext = id.split('.').pop() || 'jpg';
+    res.setHeader('Content-Type', EXT_TO_MIME[ext] || 'image/jpeg');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    res.sendFile(filePath);
+  });
 
   // Public Menu
   app.get('/api/menu', (_req, res) => {
@@ -213,64 +295,41 @@ async function startServer() {
 
   // Auth Status
   app.get('/api/auth/status', (_req, res) => {
-    const record = readStore();
-    res.json(getAuthState(record));
+    res.json(getAuthState());
   });
 
-  // One-time password claim when ADMIN_PASSWORD env var is unset
-  app.post('/api/auth/setup', (req, res) => {
-    const record = readStore();
-    const state = getAuthState(record);
-    if (state.configured) {
-      res.status(409).json({
-        error: 'A senha administrativa já está configurada.',
-      });
-      return;
-    }
-
-    const password = typeof req.body?.password === 'string' ? req.body.password.trim() : '';
-    if (password.length < 4 || password.length > 100) {
-      res.status(400).json({
-        error: 'A senha deve ter entre 4 e 100 caracteres.',
-      });
-      return;
-    }
-
-    record.adminPasswordHash = hashPassword(password);
-    record.updatedAt = new Date().toISOString();
-    writeStore(record);
-
-    res.json({ token: signToken(), source: 'claimed' });
-  });
-
-  // Password-only Login
+  // Password-only Login (strictly via server ADMIN_PASSWORD)
   app.post('/api/auth/login', (req, res) => {
+    const envPassword = getEnvPassword();
+    if (envPassword.length === 0) {
+      res.status(503).json({
+        error: 'A senha administrativa (ADMIN_PASSWORD) ainda não foi configurada no servidor.',
+      });
+      return;
+    }
+
+    const ip = getClientIp(req);
+    const rate = checkRateLimit(ip);
+    if (!rate.allowed) {
+      res.status(429).json({
+        error: 'Muitas tentativas incorretas. Aguarde alguns minutos para tentar novamente.',
+      });
+      return;
+    }
+
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
     if (!password) {
       res.status(400).json({ error: 'Informe a senha.' });
       return;
     }
 
-    const record = readStore();
-    const envPassword = getEnvPassword();
-
-    let valid = false;
-    if (envPassword.length > 0) {
-      valid = safeCompareText(password, envPassword);
-    } else if (record.adminPasswordHash) {
-      valid = verifyStoredHash(password, record.adminPasswordHash);
-    } else {
-      res.status(400).json({
-        error: 'Nenhuma senha foi definida ainda. Crie a primeira senha abaixo.',
-      });
-      return;
-    }
-
-    if (!valid) {
+    if (!safeCompareText(password, envPassword)) {
+      recordFailedLogin(ip);
       res.status(401).json({ error: 'Senha incorreta.' });
       return;
     }
 
+    clearFailedLogins(ip);
     res.json({ token: signToken() });
   });
 
@@ -473,6 +532,47 @@ async function startServer() {
     record.updatedAt = new Date().toISOString();
     writeStore(record);
     res.json({ categories: record.categories, products: record.products });
+  });
+
+  // Upload Photo (Product or Logo)
+  app.post('/api/admin/upload', requireAdmin, (req, res) => {
+    const mimeType = typeof req.body?.mimeType === 'string' ? req.body.mimeType.trim() : '';
+    const dataBase64 = typeof req.body?.dataBase64 === 'string' ? req.body.dataBase64.trim() : '';
+    const spec = MIME_TO_EXT[mimeType];
+    if (!spec) {
+      res.status(400).json({ error: 'Formato inválido. Envie JPG, PNG ou WebP.' });
+      return;
+    }
+    if (!dataBase64 || dataBase64.length > 950_000) {
+      res.status(400).json({ error: 'A imagem excede o tamanho máximo permitido.' });
+      return;
+    }
+
+    const buffer = Buffer.from(dataBase64, 'base64');
+    if (buffer.length === 0 || buffer.length > 650 * 1024) {
+      res.status(400).json({ error: 'A imagem deve ter no máximo 650 KB após compressão.' });
+      return;
+    }
+    if (!hasValidImageMagicBytes(buffer, spec.mime)) {
+      res.status(400).json({ error: 'O arquivo não corresponde a uma imagem válida.' });
+      return;
+    }
+
+    if (!fs.existsSync(IMAGES_DIR)) {
+      fs.mkdirSync(IMAGES_DIR, { recursive: true });
+    }
+    const filename = `img-${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}.${spec.ext}`;
+    const targetPath = path.resolve(IMAGES_DIR, filename);
+    if (!targetPath.startsWith(IMAGES_DIR + path.sep)) {
+      res.status(400).json({ error: 'Nome de arquivo inválido.' });
+      return;
+    }
+
+    const tmpPath = `${targetPath}.tmp`;
+    fs.writeFileSync(tmpPath, buffer);
+    fs.renameSync(tmpPath, targetPath);
+
+    res.json({ url: `/api/images/${filename}` });
   });
 
   if (process.env.NODE_ENV === 'production') {

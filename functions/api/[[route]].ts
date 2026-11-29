@@ -7,7 +7,8 @@ import type { Category, Product, TenantConfig } from '../../src/types/menu';
 
 interface KVNamespaceLike {
   get(key: string, type: 'text'): Promise<string | null>;
-  put(key: string, value: string): Promise<void>;
+  get(key: string, type: 'arrayBuffer'): Promise<ArrayBuffer | null>;
+  put(key: string, value: string | ArrayBuffer): Promise<void>;
 }
 
 interface Env {
@@ -21,7 +22,6 @@ interface StoredTenantRecord {
   tenant: TenantConfig;
   categories: Category[];
   products: Product[];
-  adminPasswordHash?: string;
   updatedAt: string;
 }
 
@@ -74,7 +74,6 @@ async function readStore(env: Env): Promise<{ record: StoredTenantRecord; storag
         tenant: parsed.tenant || createDefaultRecord(tenantId).tenant,
         categories: Array.isArray(parsed.categories) ? parsed.categories : [],
         products: Array.isArray(parsed.products) ? parsed.products : [],
-        adminPasswordHash: parsed.adminPasswordHash,
         updatedAt: parsed.updatedAt || new Date().toISOString(),
       },
       storageReady: true,
@@ -126,50 +125,30 @@ async function safeCompare(a: string, b: string): Promise<boolean> {
   return diff === 0;
 }
 
-async function hashPasswordPBKDF2(password: string): Promise<string> {
-  const salt = crypto.getRandomValues(new Uint8Array(new ArrayBuffer(16)));
-  const key = await crypto.subtle.importKey(
-    'raw',
-    new TextEncoder().encode(password),
-    'PBKDF2',
-    false,
-    ['deriveBits']
-  );
-  const bits = await crypto.subtle.deriveBits(
-    { name: 'PBKDF2', salt, iterations: 100000, hash: 'SHA-256' },
-    key,
-    256
-  );
-  return `pbkdf2:${toBase64Url(salt)}:${toBase64Url(new Uint8Array(bits))}`;
+const loginAttempts = new Map<string, { count: number; resetAt: number }>();
+const MAX_LOGIN_ATTEMPTS = 5;
+const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+
+function checkRateLimit(ip: string): boolean {
+  const now = Date.now();
+  const entry = loginAttempts.get(ip);
+  if (!entry || entry.resetAt <= now) return true;
+  return entry.count < MAX_LOGIN_ATTEMPTS;
 }
 
-async function verifyPasswordPBKDF2(password: string, storedHash: string): Promise<boolean> {
-  const parts = storedHash.split(':');
-  if (parts.length !== 3 || parts[0] !== 'pbkdf2') return false;
-  const salt = fromBase64Url(parts[1]);
-  const expected = parts[2];
-  const key = await crypto.subtle.importKey(
-    'raw',
-    new TextEncoder().encode(password),
-    'PBKDF2',
-    false,
-    ['deriveBits']
-  );
-  const bits = await crypto.subtle.deriveBits(
-    { name: 'PBKDF2', salt, iterations: 100000, hash: 'SHA-256' },
-    key,
-    256
-  );
-  const actual = toBase64Url(new Uint8Array(bits));
-  return safeCompare(actual, expected);
+function recordFailedLogin(ip: string): void {
+  const now = Date.now();
+  const entry = loginAttempts.get(ip);
+  if (!entry || entry.resetAt <= now) {
+    loginAttempts.set(ip, { count: 1, resetAt: now + LOGIN_WINDOW_MS });
+  } else {
+    entry.count += 1;
+  }
 }
 
-async function getHmacKey(env: Env, record: StoredTenantRecord): Promise<CryptoKey> {
+async function getHmacKey(env: Env): Promise<CryptoKey> {
   const secretSource =
-    (env.SESSION_SECRET || '').trim() ||
-    (env.ADMIN_PASSWORD || '').trim() ||
-    record.adminPasswordHash ||
-    '';
+    (env.SESSION_SECRET || '').trim() || (env.ADMIN_PASSWORD || '').trim();
   const rawKey = await sha256(`forno-session:${secretSource}:${getTenantId(env)}`);
   return crypto.subtle.importKey(
     'raw',
@@ -180,7 +159,7 @@ async function getHmacKey(env: Env, record: StoredTenantRecord): Promise<CryptoK
   );
 }
 
-async function signToken(env: Env, record: StoredTenantRecord): Promise<string> {
+async function signToken(env: Env): Promise<string> {
   const payload = toBase64Url(
     new TextEncoder().encode(
       JSON.stringify({
@@ -190,17 +169,18 @@ async function signToken(env: Env, record: StoredTenantRecord): Promise<string> 
       })
     )
   );
-  const key = await getHmacKey(env, record);
+  const key = await getHmacKey(env);
   const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(payload));
   return `${payload}.${toBase64Url(new Uint8Array(sig))}`;
 }
 
-async function verifyToken(token: string, env: Env, record: StoredTenantRecord): Promise<boolean> {
+async function verifyToken(token: string, env: Env): Promise<boolean> {
+  if (!(env.ADMIN_PASSWORD || '').trim()) return false;
   const parts = token.split('.');
   if (parts.length !== 2) return false;
   const [payload, sig] = parts;
   try {
-    const key = await getHmacKey(env, record);
+    const key = await getHmacKey(env);
     const validSig = await crypto.subtle.verify(
       'HMAC',
       key,
@@ -232,11 +212,68 @@ function sanitizeSlug(input: string): string {
     .slice(0, 60);
 }
 
+const IMAGE_FILENAME_RE = /^[a-z0-9-]+\.(jpg|png|webp)$/;
+
+const MIME_TO_EXT: Record<string, { ext: 'jpg' | 'png' | 'webp'; mime: string }> = {
+  'image/jpeg': { ext: 'jpg', mime: 'image/jpeg' },
+  'image/png': { ext: 'png', mime: 'image/png' },
+  'image/webp': { ext: 'webp', mime: 'image/webp' },
+};
+
+const EXT_TO_MIME: Record<string, string> = {
+  jpg: 'image/jpeg',
+  png: 'image/png',
+  webp: 'image/webp',
+};
+
+function base64ToBytes(b64: string): Uint8Array<ArrayBuffer> {
+  const binary = atob(b64);
+  const out = new Uint8Array(new ArrayBuffer(binary.length));
+  for (let i = 0; i < binary.length; i++) {
+    out[i] = binary.charCodeAt(i);
+  }
+  return out;
+}
+
+function hasValidImageMagicBytes(bytes: Uint8Array, mimeType: string): boolean {
+  if (mimeType === 'image/jpeg') {
+    return bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+  }
+  if (mimeType === 'image/png') {
+    return (
+      bytes.length >= 8 &&
+      bytes[0] === 0x89 &&
+      bytes[1] === 0x50 &&
+      bytes[2] === 0x4e &&
+      bytes[3] === 0x47 &&
+      bytes[4] === 0x0d &&
+      bytes[5] === 0x0a &&
+      bytes[6] === 0x1a &&
+      bytes[7] === 0x0a
+    );
+  }
+  if (mimeType === 'image/webp') {
+    return (
+      bytes.length >= 12 &&
+      bytes[0] === 0x52 &&
+      bytes[1] === 0x49 &&
+      bytes[2] === 0x46 &&
+      bytes[3] === 0x46 &&
+      bytes[8] === 0x57 &&
+      bytes[9] === 0x45 &&
+      bytes[10] === 0x42 &&
+      bytes[11] === 0x50
+    );
+  }
+  return false;
+}
+
 function sanitizeImageUrl(raw: unknown): string {
   if (typeof raw !== 'string') return '';
   const trimmed = raw.trim().slice(0, 500);
   if (!trimmed) return '';
   if (trimmed.startsWith('/src/assets/')) return trimmed;
+  if (/^\/api\/images\/[a-z0-9-]+\.(jpg|png|webp)$/.test(trimmed)) return trimmed;
   try {
     const parsed = new URL(trimmed);
     if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
@@ -270,6 +307,28 @@ export async function onRequest(context: PagesContext): Promise<Response> {
   const route = url.pathname.replace(/^\/api\/?/, '').replace(/\/+$/, '');
   const method = request.method.toUpperCase();
 
+  // Public Uploaded Images (serve directly before reading full tenant catalog)
+  if (method === 'GET' && route.startsWith('images/')) {
+    const id = route.slice('images/'.length).trim();
+    if (!IMAGE_FILENAME_RE.test(id) || !env.MENU_KV) {
+      return new Response(null, { status: 404 });
+    }
+    const tenantId = getTenantId(env);
+    const data = await env.MENU_KV.get(`img:${tenantId}:${id}`, 'arrayBuffer');
+    if (!data) {
+      return new Response(null, { status: 404 });
+    }
+    const ext = id.split('.').pop() || 'jpg';
+    return new Response(data, {
+      status: 200,
+      headers: {
+        'Content-Type': EXT_TO_MIME[ext] || 'image/jpeg',
+        'X-Content-Type-Options': 'nosniff',
+        'Cache-Control': 'public, max-age=31536000, immutable',
+      },
+    });
+  }
+
   const { record, storageReady } = await readStore(env);
   const envPassword = (env.ADMIN_PASSWORD || '').trim();
 
@@ -285,73 +344,56 @@ export async function onRequest(context: PagesContext): Promise<Response> {
 
   // Auth Status
   if (method === 'GET' && route === 'auth/status') {
-    if (envPassword.length > 0) {
-      return jsonResponse({ configured: true, source: 'env', storageReady });
-    }
-    if (record.adminPasswordHash) {
-      return jsonResponse({ configured: true, source: 'claimed', storageReady });
-    }
-    return jsonResponse({ configured: false, source: 'unclaimed', storageReady });
+    return jsonResponse({ configured: envPassword.length > 0, storageReady });
   }
 
-  // First-run password setup
-  if (method === 'POST' && route === 'auth/setup') {
-    if (envPassword.length > 0 || record.adminPasswordHash) {
-      return jsonResponse({ error: 'A senha administrativa já está configurada.' }, 409);
-    }
-    if (!storageReady) {
+  // Password-only Login (strictly via Cloudflare ADMIN_PASSWORD env/secret)
+  if (method === 'POST' && route === 'auth/login') {
+    if (envPassword.length === 0) {
       return jsonResponse(
         {
           error:
-            'Vincule um KV Namespace chamado MENU_KV no Cloudflare Pages (ou defina ADMIN_PASSWORD nas variáveis de ambiente).',
+            'A senha administrativa (ADMIN_PASSWORD) ainda não foi configurada no Cloudflare Pages.',
         },
-        500
+        503
       );
     }
-    const body = await parseBody(request);
-    const password = typeof body.password === 'string' ? body.password.trim() : '';
-    if (password.length < 4 || password.length > 100) {
-      return jsonResponse({ error: 'A senha deve ter entre 4 e 100 caracteres.' }, 400);
-    }
-    record.adminPasswordHash = await hashPasswordPBKDF2(password);
-    record.updatedAt = new Date().toISOString();
-    await writeStore(env, record);
-    const token = await signToken(env, record);
-    return jsonResponse({ token, source: 'claimed' });
-  }
 
-  // Password-only Login
-  if (method === 'POST' && route === 'auth/login') {
+    const clientIp = request.headers.get('CF-Connecting-IP') || 'unknown';
+    if (!checkRateLimit(clientIp)) {
+      return jsonResponse(
+        { error: 'Muitas tentativas incorretas. Aguarde alguns minutos para tentar novamente.' },
+        429
+      );
+    }
+
     const body = await parseBody(request);
     const password = typeof body.password === 'string' ? body.password : '';
     if (!password) {
       return jsonResponse({ error: 'Informe a senha.' }, 400);
     }
 
-    let valid = false;
-    if (envPassword.length > 0) {
-      valid = await safeCompare(password, envPassword);
-    } else if (record.adminPasswordHash) {
-      valid = await verifyPasswordPBKDF2(password, record.adminPasswordHash);
-    } else {
-      return jsonResponse(
-        { error: 'Nenhuma senha foi definida ainda. Crie a primeira senha abaixo.' },
-        400
-      );
-    }
-
+    const valid = await safeCompare(password, envPassword);
     if (!valid) {
+      recordFailedLogin(clientIp);
       return jsonResponse({ error: 'Senha incorreta.' }, 401);
     }
 
-    const token = await signToken(env, record);
+    loginAttempts.delete(clientIp);
+    const token = await signToken(env);
     return jsonResponse({ token });
   }
 
-  // All remaining routes require Bearer token
+  // All remaining routes require Bearer token and configured ADMIN_PASSWORD
+  if (envPassword.length === 0) {
+    return jsonResponse(
+      { error: 'Painel bloqueado: configure ADMIN_PASSWORD nas variáveis do Cloudflare Pages.' },
+      503
+    );
+  }
   const authHeader = request.headers.get('Authorization') || '';
   const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-  if (!token || !(await verifyToken(token, env, record))) {
+  if (!token || !(await verifyToken(token, env))) {
     return jsonResponse({ error: 'Sessão expirada ou não autorizada.' }, 401);
   }
 
@@ -550,6 +592,49 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     record.updatedAt = new Date().toISOString();
     await writeStore(env, record);
     return jsonResponse({ categories: record.categories, products: record.products });
+  }
+
+  // Upload Photo (Product or Logo)
+  if (method === 'POST' && route === 'admin/upload') {
+    if (!env.MENU_KV) {
+      return jsonResponse({ error: 'KV MENU_KV não vinculado.' }, 500);
+    }
+    const body = await parseBody(request);
+    const mimeType = typeof body.mimeType === 'string' ? body.mimeType.trim() : '';
+    const dataBase64 = typeof body.dataBase64 === 'string' ? body.dataBase64.trim() : '';
+    const spec = MIME_TO_EXT[mimeType];
+    if (!spec) {
+      return jsonResponse({ error: 'Formato inválido. Envie JPG, PNG ou WebP.' }, 400);
+    }
+    if (!dataBase64 || dataBase64.length > 950_000) {
+      return jsonResponse({ error: 'A imagem excede o tamanho máximo permitido.' }, 400);
+    }
+
+    let bytes: Uint8Array<ArrayBuffer>;
+    try {
+      bytes = base64ToBytes(dataBase64);
+    } catch {
+      return jsonResponse({ error: 'Dados da imagem inválidos.' }, 400);
+    }
+
+    if (bytes.length === 0 || bytes.length > 650 * 1024) {
+      return jsonResponse(
+        { error: 'A imagem deve ter no máximo 650 KB após compressão.' },
+        400
+      );
+    }
+    if (!hasValidImageMagicBytes(bytes, spec.mime)) {
+      return jsonResponse({ error: 'O arquivo não corresponde a uma imagem válida.' }, 400);
+    }
+
+    const randomHex = Array.from(crypto.getRandomValues(new Uint8Array(4)))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+    const filename = `img-${Date.now().toString(36)}-${randomHex}.${spec.ext}`;
+    const tenantId = getTenantId(env);
+    await env.MENU_KV.put(`img:${tenantId}:${filename}`, bytes.buffer);
+
+    return jsonResponse({ url: `/api/images/${filename}` });
   }
 
   return jsonResponse({ error: 'Rota não encontrada.' }, 404);

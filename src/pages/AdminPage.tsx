@@ -3,6 +3,7 @@ import {
   Download,
   Edit3,
   FolderOpen,
+  ImagePlus,
   Lock,
   LogOut,
   Package,
@@ -11,6 +12,8 @@ import {
   RotateCcw,
   Settings,
   Trash2,
+  Upload,
+  X,
 } from 'lucide-react';
 import QRCode from 'qrcode';
 import { useEffect, useMemo, useRef, useState } from 'react';
@@ -24,13 +27,14 @@ import {
   restoreDemoCatalog,
   saveCategory,
   saveProduct,
-  setupFirstPassword,
   slugify,
   toggleProductAvailability,
   updateSettings,
+  uploadImage,
   verifySession,
   type AuthStatusPayload,
 } from '../lib/apiClient';
+import { prepareImageForUpload } from '../lib/imageUpload';
 import { formatCurrencyBRL } from '../lib/whatsapp';
 import type { Category, Product, TenantConfig } from '../types/menu';
 
@@ -60,9 +64,8 @@ export function AdminPage({
   const [authStatus, setAuthStatus] = useState<AuthStatusPayload | null>(null);
   const [authChecking, setAuthChecking] = useState(true);
 
-  // Login / First-run setup state
+  // Login state
   const [password, setPassword] = useState('');
-  const [confirmPassword, setConfirmPassword] = useState('');
   const [loginError, setLoginError] = useState('');
   const [submittingAuth, setSubmittingAuth] = useState(false);
 
@@ -83,6 +86,8 @@ export function AdminPage({
   const [prodFeatured, setProdFeatured] = useState(false);
   const [prodOrder, setProdOrder] = useState('1');
   const [confirmDeleteProdId, setConfirmDeleteProdId] = useState<string | null>(null);
+  const [uploadingProductPhoto, setUploadingProductPhoto] = useState(false);
+  const prodPhotoInputRef = useRef<HTMLInputElement | null>(null);
 
   // Category editor state
   const [editingCatId, setEditingCatId] = useState<string | null>(null);
@@ -97,6 +102,8 @@ export function AdminPage({
   const [setName, setSetName] = useState(tenant.name);
   const [setLogoUrl, setSetLogoUrl] = useState(tenant.logoUrl ?? '');
   const [setHours, setSetHours] = useState(tenant.openingHours);
+  const [uploadingLogo, setUploadingLogo] = useState(false);
+  const logoInputRef = useRef<HTMLInputElement | null>(null);
 
   // QR Code state
   const [qrTargetUrl, setQrTargetUrl] = useState(() =>
@@ -121,7 +128,8 @@ export function AdminPage({
         }
       } catch {
         if (active) {
-          setAuthStatus({ configured: true, source: 'env', storageReady: true });
+          setAuthStatus({ configured: true, storageReady: true });
+          setLoginError('Não foi possível verificar o servidor. Confira se a API está ativa.');
         }
       } finally {
         if (active) setAuthChecking(false);
@@ -192,31 +200,6 @@ export function AdminPage({
     }, 5000);
   };
 
-  const handleFirstSetup = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setLoginError('');
-    if (password.trim().length < 4) {
-      setLoginError('Escolha uma senha com pelo menos 4 caracteres.');
-      return;
-    }
-    if (password !== confirmPassword) {
-      setLoginError('As senhas digitadas não coincidem.');
-      return;
-    }
-    setSubmittingAuth(true);
-    try {
-      const { token } = await setupFirstPassword(password.trim());
-      onAuthTokenChange(token);
-      setPassword('');
-      setConfirmPassword('');
-      setAuthStatus({ configured: true, source: 'claimed', storageReady: true });
-    } catch (err) {
-      setLoginError(err instanceof Error ? err.message : 'Não foi possível definir a senha.');
-    } finally {
-      setSubmittingAuth(false);
-    }
-  };
-
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoginError('');
@@ -256,6 +239,46 @@ export function AdminPage({
     setProdFeatured(product.featured);
     setProdOrder(String(product.order));
     setShowProductForm(true);
+  };
+
+  const handleUploadProductPhoto = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !authToken) return;
+    setUploadingProductPhoto(true);
+    try {
+      const prepared = await prepareImageForUpload(file, {
+        maxDimension: 960,
+        preserveTransparency: false,
+      });
+      const { url } = await uploadImage(authToken, prepared);
+      setProdImageUrl(url);
+      notify('ok', 'Foto anexada. Clique em "Salvar produto" para concluir.');
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Não foi possível enviar a foto.');
+    } finally {
+      setUploadingProductPhoto(false);
+    }
+  };
+
+  const handleUploadLogo = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !authToken) return;
+    setUploadingLogo(true);
+    try {
+      const prepared = await prepareImageForUpload(file, {
+        maxDimension: 420,
+        preserveTransparency: true,
+      });
+      const { url } = await uploadImage(authToken, prepared);
+      setSetLogoUrl(url);
+      notify('ok', 'Logotipo anexado. Clique em "Salvar configurações" para aplicar.');
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Não foi possível enviar o logotipo.');
+    } finally {
+      setUploadingLogo(false);
+    }
   };
 
   const handleSaveProduct = async (e: React.FormEvent) => {
@@ -472,9 +495,9 @@ export function AdminPage({
     );
   }
 
-  // PASSWORD-ONLY LOGIN OR FIRST-RUN CLAIM
+  // PASSWORD-ONLY LOGIN (strictly backed by server ADMIN_PASSWORD)
   if (!authToken) {
-    const needsFirstSetup = authStatus?.configured === false;
+    const isLockedUnconfigured = authStatus !== null && !authStatus.configured;
 
     return (
       <div className="min-h-screen bg-[#FAF6F0] text-[#1A1614] flex flex-col justify-center items-center px-4 py-12">
@@ -493,11 +516,11 @@ export function AdminPage({
           </div>
 
           <h1 className="font-display text-2xl font-extrabold text-[#1A1614]">
-            {needsFirstSetup ? 'Definir senha do painel' : 'Painel administrativo'}
+            {isLockedUnconfigured ? 'Painel bloqueado' : 'Painel administrativo'}
           </h1>
           <p className="mt-1.5 text-sm text-[#655B54] leading-relaxed">
-            {needsFirstSetup
-              ? 'Escolha uma senha para proteger a edição do cardápio.'
+            {isLockedUnconfigured
+              ? 'Por segurança, nenhuma senha pode ser criada pelo site. Defina a variável ADMIN_PASSWORD no painel do servidor (Cloudflare Pages ou Secrets) para liberar o acesso.'
               : `Digite a senha para gerenciar o cardápio de ${tenant.name}.`}
           </p>
 
@@ -507,59 +530,7 @@ export function AdminPage({
             </div>
           )}
 
-          {needsFirstSetup ? (
-            <form onSubmit={handleFirstSetup} className="mt-6 space-y-4">
-              <div>
-                <label htmlFor="setup-pass" className="block text-xs font-semibold text-[#1A1614] mb-1.5">
-                  Nova senha
-                </label>
-                <input
-                  id="setup-pass"
-                  type="password"
-                  required
-                  autoFocus
-                  minLength={4}
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder="Mínimo 4 caracteres"
-                  className="w-full px-3.5 py-2.5 text-sm bg-[#FAF6F0] border border-[#D9CEBE] rounded-lg focus:outline-none focus:border-[#C83228]"
-                />
-              </div>
-
-              <div>
-                <label htmlFor="setup-pass-confirm" className="block text-xs font-semibold text-[#1A1614] mb-1.5">
-                  Confirmar senha
-                </label>
-                <input
-                  id="setup-pass-confirm"
-                  type="password"
-                  required
-                  minLength={4}
-                  value={confirmPassword}
-                  onChange={(e) => setConfirmPassword(e.target.value)}
-                  placeholder="Repita a senha"
-                  className="w-full px-3.5 py-2.5 text-sm bg-[#FAF6F0] border border-[#D9CEBE] rounded-lg focus:outline-none focus:border-[#C83228]"
-                />
-              </div>
-
-              {loginError && (
-                <div
-                  role="alert"
-                  className="p-3 rounded-lg bg-[#C83228]/10 border border-[#C83228]/30 text-xs text-[#9E1F17] leading-relaxed"
-                >
-                  {loginError}
-                </div>
-              )}
-
-              <button
-                type="submit"
-                disabled={submittingAuth}
-                className="w-full py-3 px-4 min-h-[44px] bg-[#C83228] hover:bg-[#A8251C] disabled:opacity-60 text-white text-sm font-semibold rounded-lg transition-colors cursor-pointer"
-              >
-                {submittingAuth ? 'Salvando...' : 'Salvar senha e entrar'}
-              </button>
-            </form>
-          ) : (
+          {!isLockedUnconfigured && (
             <form onSubmit={handleLogin} className="mt-6 space-y-4">
               <div>
                 <label htmlFor="admin-pass" className="block text-xs font-semibold text-[#1A1614] mb-1.5">
@@ -823,20 +794,69 @@ export function AdminPage({
                 </div>
 
                 <div>
-                  <label htmlFor="p-img" className="block text-xs font-semibold mb-1">
-                    URL da imagem externa (opcional)
-                  </label>
-                  <input
-                    id="p-img"
-                    type="text"
-                    maxLength={500}
-                    value={prodImageUrl}
-                    onChange={(e) => setProdImageUrl(e.target.value)}
-                    placeholder="https://exemplo.com/minha-pizza.jpg"
-                    className="w-full px-3 py-2.5 text-sm bg-[#FAF6F0] border border-[#D9CEBE] rounded-lg focus:outline-none focus:border-[#C83228]"
-                  />
-                  <div className="mt-2 flex flex-wrap gap-2 text-xs">
-                    <span className="text-[#655B54]">Atalhos de foto modelo:</span>
+                  <span className="block text-xs font-semibold mb-1.5">
+                    Foto do produto (opcional)
+                  </span>
+
+                  <div className="flex flex-col sm:flex-row sm:items-center gap-4 p-4 bg-[#FAF6F0] border border-[#D9CEBE] rounded-xl">
+                    <div className="w-24 h-20 rounded-lg overflow-hidden bg-[#EFE7DA] border border-[#E5DDD0] shrink-0">
+                      <ProductVisual
+                        imageUrl={prodImageUrl}
+                        alt={prodName || 'Pré-visualização da foto'}
+                        categorySlug={categoryMap.get(prodCategory)?.slug}
+                        title={prodName || 'Sem foto'}
+                        lazy={false}
+                      />
+                    </div>
+
+                    <div className="flex-1 space-y-2">
+                      <input
+                        ref={prodPhotoInputRef}
+                        id="p-img-file"
+                        type="file"
+                        accept="image/jpeg,image/png,image/webp,image/gif"
+                        onChange={(e) => void handleUploadProductPhoto(e)}
+                        className="sr-only"
+                      />
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={uploadingProductPhoto || busy}
+                          onClick={() => prodPhotoInputRef.current?.click()}
+                          className="inline-flex items-center gap-2 px-3.5 py-2 min-h-[40px] bg-[#1A1614] hover:bg-[#C83228] disabled:opacity-60 text-white text-xs font-semibold rounded-lg transition-colors cursor-pointer"
+                        >
+                          <Upload className="w-3.5 h-3.5" aria-hidden="true" />
+                          <span>
+                            {uploadingProductPhoto
+                              ? 'Enviando foto...'
+                              : prodImageUrl
+                                ? 'Trocar foto'
+                                : 'Anexar foto'}
+                          </span>
+                        </button>
+
+                        {prodImageUrl && (
+                          <button
+                            type="button"
+                            disabled={uploadingProductPhoto || busy}
+                            onClick={() => setProdImageUrl('')}
+                            className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] border border-[#D9CEBE] bg-[#FFFDF9] hover:bg-[#F3ECE1] text-xs font-semibold text-[#524942] rounded-lg transition-colors cursor-pointer"
+                          >
+                            <X className="w-3.5 h-3.5" aria-hidden="true" />
+                            <span>Remover</span>
+                          </button>
+                        )}
+                      </div>
+
+                      <p className="text-xs text-[#655B54]">
+                        Escolha uma imagem da galeria ou tire uma foto pelo celular (JPG, PNG ou WebP).
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="mt-2.5 flex flex-wrap items-center gap-2 text-xs">
+                    <span className="text-[#655B54]">Ou use uma foto pronta:</span>
                     {(
                       [
                         ['Margherita', DEMO_IMAGES.margherita],
@@ -890,7 +910,7 @@ export function AdminPage({
                   </button>
                   <button
                     type="submit"
-                    disabled={busy}
+                    disabled={busy || uploadingProductPhoto}
                     className="px-5 py-2.5 bg-[#C83228] hover:bg-[#A8251C] disabled:opacity-60 text-white text-sm font-semibold rounded-lg cursor-pointer"
                   >
                     {busy ? 'Salvando...' : 'Salvar produto'}
@@ -1208,18 +1228,67 @@ export function AdminPage({
               </div>
 
               <div>
-                <label htmlFor="s-logo" className="block text-xs font-semibold mb-1">
-                  URL do logotipo (opcional)
-                </label>
-                <input
-                  id="s-logo"
-                  type="text"
-                  maxLength={500}
-                  value={setLogoUrl}
-                  onChange={(e) => setSetLogoUrl(e.target.value)}
-                  placeholder="https://..."
-                  className="w-full px-3 py-2.5 text-sm bg-[#FAF6F0] border border-[#D9CEBE] rounded-lg focus:outline-none focus:border-[#C83228]"
-                />
+                <span className="block text-xs font-semibold mb-1.5">
+                  Logotipo da pizzaria (opcional)
+                </span>
+                <div className="flex flex-col sm:flex-row sm:items-center gap-4 p-4 bg-[#FAF6F0] border border-[#D9CEBE] rounded-xl">
+                  <div className="w-16 h-16 rounded-lg overflow-hidden bg-[#EFE7DA] border border-[#E5DDD0] flex items-center justify-center shrink-0">
+                    {setLogoUrl ? (
+                      <img
+                        src={setLogoUrl}
+                        alt={setName || 'Logotipo'}
+                        className="w-full h-full object-cover"
+                      />
+                    ) : (
+                      <ImagePlus className="w-5 h-5 text-[#655B54]" aria-hidden="true" />
+                    )}
+                  </div>
+
+                  <div className="flex-1 space-y-2">
+                    <input
+                      ref={logoInputRef}
+                      id="s-logo-file"
+                      type="file"
+                      accept="image/jpeg,image/png,image/webp,image/gif"
+                      onChange={(e) => void handleUploadLogo(e)}
+                      className="sr-only"
+                    />
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={uploadingLogo || busy}
+                        onClick={() => logoInputRef.current?.click()}
+                        className="inline-flex items-center gap-2 px-3.5 py-2 min-h-[40px] bg-[#1A1614] hover:bg-[#C83228] disabled:opacity-60 text-white text-xs font-semibold rounded-lg transition-colors cursor-pointer"
+                      >
+                        <Upload className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>
+                          {uploadingLogo
+                            ? 'Enviando logo...'
+                            : setLogoUrl
+                              ? 'Trocar logotipo'
+                              : 'Anexar logotipo'}
+                        </span>
+                      </button>
+
+                      {setLogoUrl && (
+                        <button
+                          type="button"
+                          disabled={uploadingLogo || busy}
+                          onClick={() => setSetLogoUrl('')}
+                          className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] border border-[#D9CEBE] bg-[#FFFDF9] hover:bg-[#F3ECE1] text-xs font-semibold text-[#524942] rounded-lg transition-colors cursor-pointer"
+                        >
+                          <X className="w-3.5 h-3.5" aria-hidden="true" />
+                          <span>Remover</span>
+                        </button>
+                      )}
+                    </div>
+
+                    <p className="text-xs text-[#655B54]">
+                      Envie a imagem da marca para aparecer no cabeçalho do cardápio.
+                    </p>
+                  </div>
+                </div>
               </div>
 
               <div>
@@ -1240,7 +1309,7 @@ export function AdminPage({
               <div className="pt-2 flex justify-end">
                 <button
                   type="submit"
-                  disabled={busy}
+                  disabled={busy || uploadingLogo}
                   className="px-6 py-3 min-h-[44px] bg-[#C83228] hover:bg-[#A8251C] disabled:opacity-60 text-white text-sm font-semibold rounded-lg cursor-pointer"
                 >
                   {busy ? 'Salvando...' : 'Salvar configurações'}
