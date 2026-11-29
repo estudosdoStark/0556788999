@@ -1,11 +1,11 @@
-import { lazy, Suspense, useEffect, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
 import { ErrorBoundary } from './components/ErrorBoundary';
-import { TENANT_ID } from './lib/firebase';
 import {
-  getDemoFallbackState,
-  subscribeTenantData,
-  type TenantSnapshotState,
-} from './lib/tenantService';
+  DEMO_CATEGORIES,
+  DEMO_PRODUCTS,
+  DEMO_TENANT_SETTINGS,
+} from './data/demoData';
+import { fetchMenu, type MenuPayload } from './lib/apiClient';
 import { StorefrontPage } from './pages/StorefrontPage';
 
 const AdminPage = lazy(() =>
@@ -16,15 +16,27 @@ function isAdminPath(pathname: string): boolean {
   return pathname.replace(/\/+$/, '') === '/admin';
 }
 
+function getFallbackMenu(): MenuPayload {
+  return {
+    tenant: {
+      id: 'forno-27',
+      adminUid: 'password-admin',
+      ...DEMO_TENANT_SETTINGS,
+    },
+    categories: DEMO_CATEGORIES.map((c) => ({ ...c })),
+    products: DEMO_PRODUCTS.map((p) => ({ ...p })),
+    storageReady: true,
+  };
+}
+
 function AppContent() {
   const [routeAdmin, setRouteAdmin] = useState<boolean>(() =>
     typeof window !== 'undefined' ? isAdminPath(window.location.pathname) : false
   );
-  const [tenantState, setTenantState] = useState<TenantSnapshotState>(() =>
-    getDemoFallbackState()
-  );
+  const [menuState, setMenuState] = useState<MenuPayload>(() => getFallbackMenu());
   const [loading, setLoading] = useState(true);
-  const [snapshotError, setSnapshotError] = useState<Error | null>(null);
+  // Keep admin Bearer token strictly in React memory (never localStorage/sessionStorage)
+  const [authToken, setAuthToken] = useState<string | null>(null);
 
   useEffect(() => {
     const onPopState = () => {
@@ -34,30 +46,26 @@ function AppContent() {
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
-  useEffect(() => {
-    const unsubscribe = subscribeTenantData(
-      TENANT_ID,
-      (next) => {
-        setTenantState(next);
-        setLoading(false);
-      },
-      (err) => {
-        setLoading(false);
-        setSnapshotError(err);
-      }
-    );
-    return () => unsubscribe();
+  const refreshMenu = useCallback(async () => {
+    try {
+      const payload = await fetchMenu();
+      setMenuState(payload);
+    } catch {
+      // Keep fallback demo data if API is temporarily unreachable
+    } finally {
+      setLoading(false);
+    }
   }, []);
 
   useEffect(() => {
-    document.title = routeAdmin
-      ? `${tenantState.tenant.name} — Painel Administrativo`
-      : `${tenantState.tenant.name} — Pizzaria Artesanal`;
-  }, [routeAdmin, tenantState.tenant.name]);
+    void refreshMenu();
+  }, [refreshMenu]);
 
-  if (snapshotError) {
-    throw snapshotError;
-  }
+  useEffect(() => {
+    document.title = routeAdmin
+      ? `${menuState.tenant.name} — Painel Administrativo`
+      : `${menuState.tenant.name} — Cardápio Digital`;
+  }, [routeAdmin, menuState.tenant.name]);
 
   const navigate = (toAdmin: boolean) => {
     const nextPath = toAdmin ? '/admin' : '/';
@@ -78,11 +86,13 @@ function AppContent() {
         }
       >
         <AdminPage
-          tenant={tenantState.tenant}
-          categories={tenantState.categories}
-          products={tenantState.products}
-          tenantExistsInDb={tenantState.tenantExistsInDb}
-          isUsingDemoCatalog={tenantState.isUsingDemoCatalog}
+          tenant={menuState.tenant}
+          categories={menuState.categories}
+          products={menuState.products}
+          storageReady={menuState.storageReady}
+          authToken={authToken}
+          onAuthTokenChange={setAuthToken}
+          onRefreshMenu={refreshMenu}
           onNavigateHome={() => navigate(false)}
         />
       </Suspense>
@@ -91,9 +101,9 @@ function AppContent() {
 
   return (
     <StorefrontPage
-      tenant={tenantState.tenant}
-      categories={tenantState.categories}
-      products={tenantState.products}
+      tenant={menuState.tenant}
+      categories={menuState.categories}
+      products={menuState.products}
       loading={loading}
       onNavigateAdmin={() => navigate(true)}
     />

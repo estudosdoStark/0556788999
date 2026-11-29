@@ -1,44 +1,36 @@
 import {
-  GoogleAuthProvider,
-  onAuthStateChanged,
-  signInWithEmailAndPassword,
-  signInWithPopup,
-  signOut,
-  type User,
-} from 'firebase/auth';
-import {
   ArrowLeft,
-  Check,
-  Copy,
   Download,
   Edit3,
   FolderOpen,
+  Lock,
   LogOut,
   Package,
   Plus,
   QrCode,
+  RotateCcw,
   Settings,
-  ShieldAlert,
-  Sparkles,
   Trash2,
 } from 'lucide-react';
 import QRCode from 'qrcode';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ProductVisual } from '../components/ProductVisual';
 import { DEMO_IMAGES } from '../data/demoData';
-import { auth, TENANT_ID } from '../lib/firebase';
 import {
-  BOOTSTRAP_OWNER_EMAIL,
-  bootstrapTenantForOwner,
   deleteCategory,
   deleteProduct,
+  fetchAuthStatus,
+  loginWithPassword,
+  restoreDemoCatalog,
   saveCategory,
   saveProduct,
-  seedDemoCatalogForTenant,
+  setupFirstPassword,
   slugify,
   toggleProductAvailability,
-  updateTenantSettings,
-} from '../lib/tenantService';
+  updateSettings,
+  verifySession,
+  type AuthStatusPayload,
+} from '../lib/apiClient';
 import { formatCurrencyBRL } from '../lib/whatsapp';
 import type { Category, Product, TenantConfig } from '../types/menu';
 
@@ -46,8 +38,10 @@ interface AdminPageProps {
   tenant: TenantConfig;
   categories: Category[];
   products: Product[];
-  tenantExistsInDb: boolean;
-  isUsingDemoCatalog: boolean;
+  storageReady: boolean;
+  authToken: string | null;
+  onAuthTokenChange: (token: string | null) => void;
+  onRefreshMenu: () => Promise<void>;
   onNavigateHome: () => void;
 }
 
@@ -57,24 +51,25 @@ export function AdminPage({
   tenant,
   categories,
   products,
-  tenantExistsInDb,
-  isUsingDemoCatalog,
+  storageReady,
+  authToken,
+  onAuthTokenChange,
+  onRefreshMenu,
   onNavigateHome,
 }: AdminPageProps) {
-  const [user, setUser] = useState<User | null>(null);
-  const [authReady, setAuthReady] = useState(false);
+  const [authStatus, setAuthStatus] = useState<AuthStatusPayload | null>(null);
+  const [authChecking, setAuthChecking] = useState(true);
 
-  // Login form state
-  const [email, setEmail] = useState('');
+  // Login / First-run setup state
   const [password, setPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
   const [loginError, setLoginError] = useState('');
-  const [loggingIn, setLoggingIn] = useState(false);
+  const [submittingAuth, setSubmittingAuth] = useState(false);
 
   // Admin navigation & feedback
   const [activeTab, setActiveTab] = useState<AdminTab>('produtos');
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
-  const [copiedUid, setCopiedUid] = useState(false);
 
   // Product editor state
   const [editingProductId, setEditingProductId] = useState<string | null>(null);
@@ -101,13 +96,7 @@ export function AdminPage({
   // Settings editor state
   const [setName, setSetName] = useState(tenant.name);
   const [setLogoUrl, setSetLogoUrl] = useState(tenant.logoUrl ?? '');
-  const [setWhatsapp, setSetWhatsapp] = useState(tenant.whatsapp);
-  const [setAddress, setSetAddress] = useState(tenant.address);
   const [setHours, setSetHours] = useState(tenant.openingHours);
-  const [setInstagram, setSetInstagram] = useState(tenant.instagram ?? '');
-  const [setDeliveryInfo, setSetDeliveryInfo] = useState(tenant.deliveryInfo ?? '');
-  const [setAboutTitle, setSetAboutTitle] = useState(tenant.aboutTitle ?? '');
-  const [setAboutText, setSetAboutText] = useState(tenant.aboutText ?? '');
 
   // QR Code state
   const [qrTargetUrl, setQrTargetUrl] = useState(() =>
@@ -117,28 +106,38 @@ export function AdminPage({
   const qrCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
   useEffect(() => {
-    const unsub = onAuthStateChanged(auth, (nextUser) => {
-      setUser(nextUser);
-      setAuthReady(true);
-    });
-    return () => unsub();
-  }, []);
+    let active = true;
+    async function initAuth() {
+      try {
+        const status = await fetchAuthStatus();
+        if (!active) return;
+        setAuthStatus(status);
+        if (authToken) {
+          try {
+            await verifySession(authToken);
+          } catch {
+            if (active) onAuthTokenChange(null);
+          }
+        }
+      } catch {
+        if (active) {
+          setAuthStatus({ configured: true, source: 'env', storageReady: true });
+        }
+      } finally {
+        if (active) setAuthChecking(false);
+      }
+    }
+    void initAuth();
+    return () => {
+      active = false;
+    };
+  }, [authToken, onAuthTokenChange]);
 
   useEffect(() => {
     setSetName(tenant.name);
     setSetLogoUrl(tenant.logoUrl ?? '');
-    setSetWhatsapp(tenant.whatsapp);
-    setSetAddress(tenant.address);
     setSetHours(tenant.openingHours);
-    setSetInstagram(tenant.instagram ?? '');
-    setSetDeliveryInfo(tenant.deliveryInfo ?? '');
-    setSetAboutTitle(tenant.aboutTitle ?? '');
-    setSetAboutText(tenant.aboutText ?? '');
   }, [tenant]);
-
-  const isAuthorizedAdmin = Boolean(
-    user && tenantExistsInDb && tenant.adminUid && user.uid === tenant.adminUid
-  );
 
   const sortedCategories = useMemo(
     () => [...categories].sort((a, b) => a.order - b.order),
@@ -158,13 +157,11 @@ export function AdminPage({
 
   const productCountByCategory = useMemo(() => {
     const counts = new Map<string, number>();
-    if (!isUsingDemoCatalog) {
-      products.forEach((p) => {
-        counts.set(p.categoryId, (counts.get(p.categoryId) ?? 0) + 1);
-      });
-    }
+    products.forEach((p) => {
+      counts.set(p.categoryId, (counts.get(p.categoryId) ?? 0) + 1);
+    });
     return counts;
-  }, [products, isUsingDemoCatalog]);
+  }, [products]);
 
   useEffect(() => {
     if (activeTab !== 'qrcode' || !qrTargetUrl.trim()) return;
@@ -195,83 +192,43 @@ export function AdminPage({
     }, 5000);
   };
 
-  const [bootstrapping, setBootstrapping] = useState(false);
-  const autoBootstrappedRef = useRef(false);
-
-  const canAutoBootstrap = Boolean(
-    user &&
-      !tenantExistsInDb &&
-      user.emailVerified &&
-      user.email === BOOTSTRAP_OWNER_EMAIL
-  );
-
-  const handleBootstrapTenant = async (uid: string) => {
-    setBootstrapping(true);
+  const handleFirstSetup = async (e: React.FormEvent) => {
+    e.preventDefault();
     setLoginError('');
+    if (password.trim().length < 4) {
+      setLoginError('Escolha uma senha com pelo menos 4 caracteres.');
+      return;
+    }
+    if (password !== confirmPassword) {
+      setLoginError('As senhas digitadas não coincidem.');
+      return;
+    }
+    setSubmittingAuth(true);
     try {
-      await bootstrapTenantForOwner(TENANT_ID, uid);
-      notify('ok', `Estabelecimento "${TENANT_ID}" inicializado com o cardápio FORNO 27.`);
+      const { token } = await setupFirstPassword(password.trim());
+      onAuthTokenChange(token);
+      setPassword('');
+      setConfirmPassword('');
+      setAuthStatus({ configured: true, source: 'claimed', storageReady: true });
     } catch (err) {
-      notify(
-        'err',
-        err instanceof Error
-          ? err.message
-          : 'Não foi possível inicializar o estabelecimento no Firestore.'
-      );
+      setLoginError(err instanceof Error ? err.message : 'Não foi possível definir a senha.');
     } finally {
-      setBootstrapping(false);
+      setSubmittingAuth(false);
     }
   };
-
-  useEffect(() => {
-    if (canAutoBootstrap && user && !autoBootstrappedRef.current) {
-      autoBootstrappedRef.current = true;
-      void handleBootstrapTenant(user.uid);
-    }
-  }, [canAutoBootstrap, user]);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoginError('');
-    setLoggingIn(true);
+    setSubmittingAuth(true);
     try {
-      await signInWithEmailAndPassword(auth, email.trim(), password);
-    } catch (err: unknown) {
-      const code = (err as { code?: string })?.code ?? '';
-      if (code === 'auth/invalid-credential' || code === 'auth/wrong-password' || code === 'auth/user-not-found') {
-        setLoginError('E-mail ou senha incorretos.');
-      } else if (code === 'auth/operation-not-allowed') {
-        setLoginError(
-          'O login por E-mail e Senha ainda não está ativado no Firebase Authentication deste projeto. Use "Entrar com Google" abaixo ou ative no Console.'
-        );
-      } else if (code === 'auth/too-many-requests') {
-        setLoginError('Muitas tentativas seguidas. Aguarde alguns instantes.');
-      } else {
-        setLoginError('Não foi possível entrar. Verifique suas credenciais.');
-      }
+      const { token } = await loginWithPassword(password);
+      onAuthTokenChange(token);
+      setPassword('');
+    } catch (err) {
+      setLoginError(err instanceof Error ? err.message : 'Senha incorreta.');
     } finally {
-      setLoggingIn(false);
-    }
-  };
-
-  const handleGoogleLogin = async () => {
-    setLoginError('');
-    setLoggingIn(true);
-    try {
-      const provider = new GoogleAuthProvider();
-      provider.setCustomParameters({ prompt: 'select_account' });
-      await signInWithPopup(auth, provider);
-    } catch (err: unknown) {
-      const code = (err as { code?: string })?.code ?? '';
-      if (code === 'auth/popup-closed-by-user') {
-        setLoginError('Janela de login fechada antes da conclusão.');
-      } else if (code === 'auth/popup-blocked') {
-        setLoginError('O navegador bloqueou o popup de login. Permita popups e tente novamente.');
-      } else {
-        setLoginError('Não foi possível entrar com o Google.');
-      }
-    } finally {
-      setLoggingIn(false);
+      setSubmittingAuth(false);
     }
   };
 
@@ -284,7 +241,7 @@ export function AdminPage({
     setProdImageUrl('');
     setProdAvailable(true);
     setProdFeatured(false);
-    setProdOrder(String((isUsingDemoCatalog ? 0 : products.length) + 1));
+    setProdOrder(String(products.length + 1));
     setShowProductForm(true);
   };
 
@@ -303,10 +260,11 @@ export function AdminPage({
 
   const handleSaveProduct = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!authToken) return;
     setBusy(true);
     try {
       const parsedPrice = Number(prodPrice.replace(',', '.'));
-      await saveProduct(TENANT_ID, {
+      await saveProduct(authToken, {
         id: editingProductId ?? undefined,
         name: prodName,
         description: prodDesc,
@@ -317,8 +275,9 @@ export function AdminPage({
         featured: prodFeatured,
         order: Number(prodOrder) || 0,
       });
+      await onRefreshMenu();
       setShowProductForm(false);
-      notify('ok', editingProductId ? 'Produto atualizado com sucesso.' : 'Produto adicionado ao cardápio.');
+      notify('ok', editingProductId ? 'Produto atualizado.' : 'Produto adicionado ao cardápio.');
     } catch (err) {
       notify('err', err instanceof Error ? err.message : 'Erro ao salvar produto.');
     } finally {
@@ -327,13 +286,11 @@ export function AdminPage({
   };
 
   const handleToggleAvailability = async (product: Product) => {
-    if (isUsingDemoCatalog) {
-      notify('err', 'Importe ou crie produtos reais no banco antes de alterar a disponibilidade.');
-      return;
-    }
+    if (!authToken) return;
     setBusy(true);
     try {
-      await toggleProductAvailability(TENANT_ID, product.id, !product.available);
+      await toggleProductAvailability(authToken, product.id, !product.available);
+      await onRefreshMenu();
       notify(
         'ok',
         !product.available ? `${product.name} ativado no cardápio.` : `${product.name} pausado.`
@@ -346,9 +303,11 @@ export function AdminPage({
   };
 
   const handleDeleteProduct = async (productId: string) => {
+    if (!authToken) return;
     setBusy(true);
     try {
-      await deleteProduct(TENANT_ID, productId);
+      await deleteProduct(authToken, productId);
+      await onRefreshMenu();
       setConfirmDeleteProdId(null);
       notify('ok', 'Produto excluído.');
     } catch (err) {
@@ -362,7 +321,7 @@ export function AdminPage({
     setEditingCatId(null);
     setCatName('');
     setCatSlug('');
-    setCatOrder(String((isUsingDemoCatalog ? 0 : categories.length) + 1));
+    setCatOrder(String(categories.length + 1));
     setCatActive(true);
     setShowCatForm(true);
   };
@@ -378,15 +337,17 @@ export function AdminPage({
 
   const handleSaveCategory = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!authToken) return;
     setBusy(true);
     try {
-      await saveCategory(TENANT_ID, {
+      await saveCategory(authToken, {
         id: editingCatId ?? undefined,
         name: catName,
         slug: catSlug || slugify(catName),
         order: Number(catOrder) || 0,
         active: catActive,
       });
+      await onRefreshMenu();
       setShowCatForm(false);
       notify('ok', editingCatId ? 'Categoria atualizada.' : 'Categoria criada.');
     } catch (err) {
@@ -397,6 +358,7 @@ export function AdminPage({
   };
 
   const handleDeleteCategory = async (catId: string) => {
+    if (!authToken) return;
     const linked = productCountByCategory.get(catId) ?? 0;
     if (linked > 0) {
       notify('err', `Não é possível excluir: há ${linked} produto(s) vinculado(s) a esta categoria.`);
@@ -404,7 +366,8 @@ export function AdminPage({
     }
     setBusy(true);
     try {
-      await deleteCategory(TENANT_ID, catId);
+      await deleteCategory(authToken, catId);
+      await onRefreshMenu();
       setConfirmDeleteCatId(null);
       notify('ok', 'Categoria excluída.');
     } catch (err) {
@@ -416,20 +379,16 @@ export function AdminPage({
 
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!authToken) return;
     setBusy(true);
     try {
-      await updateTenantSettings(TENANT_ID, {
+      await updateSettings(authToken, {
         name: setName,
         logoUrl: setLogoUrl,
-        whatsapp: setWhatsapp,
-        address: setAddress,
         openingHours: setHours,
-        instagram: setInstagram,
-        deliveryInfo: setDeliveryInfo,
-        aboutTitle: setAboutTitle,
-        aboutText: setAboutText,
       });
-      notify('ok', 'Configurações do estabelecimento atualizadas.');
+      await onRefreshMenu();
+      notify('ok', 'Configurações atualizadas.');
     } catch (err) {
       notify('err', err instanceof Error ? err.message : 'Erro ao salvar configurações.');
     } finally {
@@ -437,13 +396,15 @@ export function AdminPage({
     }
   };
 
-  const handleSeedDemo = async () => {
+  const handleRestoreDemo = async () => {
+    if (!authToken) return;
     setBusy(true);
     try {
-      await seedDemoCatalogForTenant(TENANT_ID);
-      notify('ok', 'Cardápio demonstrativo importado para o Firestore com sucesso.');
+      await restoreDemoCatalog(authToken);
+      await onRefreshMenu();
+      notify('ok', 'Cardápio demonstrativo FORNO 27 restaurado.');
     } catch (err) {
-      notify('err', err instanceof Error ? err.message : 'Erro ao importar cardápio.');
+      notify('err', err instanceof Error ? err.message : 'Erro ao restaurar cardápio.');
     } finally {
       setBusy(false);
     }
@@ -458,16 +419,13 @@ export function AdminPage({
       const ctx = canvas.getContext('2d');
       if (!ctx) return;
 
-      // Clean warm background
       ctx.fillStyle = '#FAF6F0';
       ctx.fillRect(0, 0, canvas.width, canvas.height);
 
-      // Subtle frame
       ctx.strokeStyle = '#E5DDD0';
       ctx.lineWidth = 6;
       ctx.strokeRect(24, 24, canvas.width - 48, canvas.height - 48);
 
-      // Brand header
       ctx.fillStyle = '#C83228';
       ctx.font = 'bold 28px sans-serif';
       ctx.textAlign = 'center';
@@ -477,7 +435,6 @@ export function AdminPage({
       ctx.font = 'bold 54px sans-serif';
       ctx.fillText(tenant.name.toUpperCase(), canvas.width / 2, 165);
 
-      // QR image
       const qrCanvas = document.createElement('canvas');
       await QRCode.toCanvas(qrCanvas, qrTargetUrl.trim(), {
         width: 680,
@@ -489,10 +446,9 @@ export function AdminPage({
       });
       ctx.drawImage(qrCanvas, (canvas.width - 680) / 2, 220, 680, 680);
 
-      // Footer instruction
       ctx.fillStyle = '#524942';
       ctx.font = '600 28px sans-serif';
-      ctx.fillText('Aponte a câmera do celular para fazer seu pedido', canvas.width / 2, 975);
+      ctx.fillText('Aponte a câmera do celular para abrir o cardápio', canvas.width / 2, 975);
 
       ctx.fillStyle = '#8B8077';
       ctx.font = '22px sans-serif';
@@ -501,217 +457,145 @@ export function AdminPage({
       const pngUrl = canvas.toDataURL('image/png');
       const link = document.createElement('a');
       link.href = pngUrl;
-      link.download = `qrcode-${tenant.slug || TENANT_ID}.png`;
+      link.download = `qrcode-${tenant.slug || 'cardapio'}.png`;
       link.click();
     } catch {
       notify('err', 'Não foi possível gerar o arquivo PNG do QR Code.');
     }
   };
 
-  if (!authReady) {
+  if (authChecking) {
     return (
       <div className="min-h-screen bg-[#FAF6F0] flex items-center justify-center p-6">
-        <p className="text-sm text-[#655B54]">Verificando sessão administrativa...</p>
+        <p className="text-sm text-[#655B54]">Verificando acesso...</p>
       </div>
     );
   }
 
-  // LOGIN SCREEN (NO PUBLIC SIGNUP)
-  if (!user) {
+  // PASSWORD-ONLY LOGIN OR FIRST-RUN CLAIM
+  if (!authToken) {
+    const needsFirstSetup = authStatus?.configured === false;
+
     return (
       <div className="min-h-screen bg-[#FAF6F0] text-[#1A1614] flex flex-col justify-center items-center px-4 py-12">
-        <div className="w-full max-w-md bg-[#FFFDF9] border border-[#E5DDD0] rounded-2xl p-8">
+        <div className="w-full max-w-sm bg-[#FFFDF9] border border-[#E5DDD0] rounded-2xl p-7 sm:p-8">
           <button
             type="button"
             onClick={onNavigateHome}
             className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#655B54] hover:text-[#1A1614] mb-6 cursor-pointer"
           >
             <ArrowLeft className="w-4 h-4" aria-hidden="true" />
-            <span>Voltar para {tenant.name}</span>
+            <span>Voltar para o cardápio</span>
           </button>
 
-          <p className="text-xs font-semibold text-[#C83228] mb-1">
-            Painel do estabelecimento · {TENANT_ID}
-          </p>
+          <div className="w-10 h-10 rounded-xl bg-[#F3ECE1] text-[#C83228] flex items-center justify-center mb-4">
+            <Lock className="w-5 h-5" aria-hidden="true" />
+          </div>
+
           <h1 className="font-display text-2xl font-extrabold text-[#1A1614]">
-            Acesso administrativo
+            {needsFirstSetup ? 'Definir senha do painel' : 'Painel administrativo'}
           </h1>
-          <p className="mt-2 text-sm text-[#655B54] leading-relaxed">
-            Entre com o e-mail e a senha cadastrados pelo administrador do sistema. Não há cadastro público nesta página.
+          <p className="mt-1.5 text-sm text-[#655B54] leading-relaxed">
+            {needsFirstSetup
+              ? 'Escolha uma senha para proteger a edição do cardápio.'
+              : `Digite a senha para gerenciar o cardápio de ${tenant.name}.`}
           </p>
 
-          <form onSubmit={handleLogin} className="mt-6 space-y-4">
-            <div>
-              <label htmlFor="admin-email" className="block text-xs font-semibold text-[#1A1614] mb-1.5">
-                E-mail
-              </label>
-              <input
-                id="admin-email"
-                type="email"
-                required
-                autoComplete="email"
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                placeholder="admin@suapizzaria.com.br"
-                className="w-full px-3.5 py-2.5 text-sm bg-[#FAF6F0] border border-[#D9CEBE] rounded-lg focus:outline-none focus:border-[#C83228]"
-              />
+          {!storageReady && (
+            <div className="mt-4 p-3 rounded-lg bg-[#C83228]/10 border border-[#C83228]/30 text-xs text-[#9E1F17] leading-relaxed">
+              No Cloudflare Pages, vincule um KV Namespace chamado <code className="font-mono font-semibold">MENU_KV</code> em <strong>Settings → Functions</strong> para salvar alterações.
             </div>
-
-            <div>
-              <label htmlFor="admin-pass" className="block text-xs font-semibold text-[#1A1614] mb-1.5">
-                Senha
-              </label>
-              <input
-                id="admin-pass"
-                type="password"
-                required
-                autoComplete="current-password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder="••••••••"
-                className="w-full px-3.5 py-2.5 text-sm bg-[#FAF6F0] border border-[#D9CEBE] rounded-lg focus:outline-none focus:border-[#C83228]"
-              />
-            </div>
-
-            {loginError && (
-              <div
-                role="alert"
-                className="p-3 rounded-lg bg-[#C83228]/10 border border-[#C83228]/30 text-xs text-[#9E1F17] leading-relaxed"
-              >
-                {loginError}
-              </div>
-            )}
-
-            <button
-              type="submit"
-              disabled={loggingIn}
-              className="w-full py-3 px-4 min-h-[44px] bg-[#C83228] hover:bg-[#A8251C] disabled:opacity-60 text-white text-sm font-semibold rounded-lg transition-colors cursor-pointer"
-            >
-              {loggingIn ? 'Entrando...' : 'Entrar com e-mail e senha'}
-            </button>
-          </form>
-
-          <div className="my-5 flex items-center gap-3">
-            <div className="h-px flex-1 bg-[#E5DDD0]" />
-            <span className="text-xs text-[#655B54]">ou</span>
-            <div className="h-px flex-1 bg-[#E5DDD0]" />
-          </div>
-
-          <button
-            type="button"
-            disabled={loggingIn}
-            onClick={() => void handleGoogleLogin()}
-            className="w-full py-3 px-4 min-h-[44px] bg-[#FAF6F0] hover:bg-[#F3ECE1] border border-[#D9CEBE] text-[#1A1614] text-sm font-semibold rounded-lg transition-colors flex items-center justify-center gap-2.5 cursor-pointer disabled:opacity-60"
-          >
-            <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
-              <path
-                fill="#4285F4"
-                d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z"
-              />
-              <path
-                fill="#34A853"
-                d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24Z"
-              />
-              <path
-                fill="#FBBC05"
-                d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14Z"
-              />
-              <path
-                fill="#EA4335"
-                d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96Z"
-              />
-            </svg>
-            <span>Entrar com Google</span>
-          </button>
-        </div>
-      </div>
-    );
-  }
-
-  // AUTHORIZATION GUARD (UID MUST MATCH tenant.adminUid)
-  if (!isAuthorizedAdmin) {
-    return (
-      <div className="min-h-screen bg-[#FAF6F0] text-[#1A1614] flex flex-col justify-center items-center px-4 py-12">
-        <div className="w-full max-w-lg bg-[#FFFDF9] border border-[#E5DDD0] rounded-2xl p-8 space-y-5">
-          <div className="w-11 h-11 rounded-full bg-[#C83228]/10 text-[#C83228] flex items-center justify-center">
-            <ShieldAlert className="w-5 h-5" aria-hidden="true" />
-          </div>
-
-          <div>
-            <h1 className="font-display text-2xl font-bold text-[#1A1614]">
-              {!tenantExistsInDb
-                ? `Estabelecimento "${TENANT_ID}" ainda não vinculado`
-                : 'Acesso não autorizado para este estabelecimento'}
-            </h1>
-            <p className="mt-2 text-sm text-[#524942] leading-relaxed">
-              {!tenantExistsInDb
-                ? canAutoBootstrap
-                  ? `Inicializando o documento tenants/${TENANT_ID} e o cardápio demonstrativo no Firestore para a sua conta...`
-                  : `Sua conta (${user.email ?? 'autenticada'}) está conectada, mas o documento tenants/${TENANT_ID} ainda não foi criado no Firestore com o seu UID de administrador.`
-                : `O usuário autenticado (${user.email ?? user.uid}) não corresponde ao adminUid configurado para o estabelecimento "${TENANT_ID}".`}
-            </p>
-          </div>
-
-          {canAutoBootstrap && (
-            <button
-              type="button"
-              disabled={bootstrapping}
-              onClick={() => void handleBootstrapTenant(user.uid)}
-              className="w-full py-3 px-4 min-h-[44px] bg-[#C83228] hover:bg-[#A8251C] disabled:opacity-60 text-white text-sm font-semibold rounded-lg transition-colors cursor-pointer"
-            >
-              {bootstrapping
-                ? 'Inicializando FORNO 27 no Firestore...'
-                : `Inicializar "${TENANT_ID}" no Firestore agora`}
-            </button>
           )}
 
-          <div className="p-4 rounded-xl bg-[#FAF6F0] border border-[#E5DDD0] space-y-2">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-semibold text-[#655B54]">Seu UID no Firebase Auth</span>
-              <button
-                type="button"
-                onClick={() => {
-                  void navigator.clipboard.writeText(user.uid);
-                  setCopiedUid(true);
-                  setTimeout(() => setCopiedUid(false), 2000);
-                }}
-                className="inline-flex items-center gap-1 text-xs font-semibold text-[#C83228] hover:underline cursor-pointer"
-              >
-                {copiedUid ? (
-                  <>
-                    <Check className="w-3.5 h-3.5" aria-hidden="true" />
-                    <span>Copiado</span>
-                  </>
-                ) : (
-                  <>
-                    <Copy className="w-3.5 h-3.5" aria-hidden="true" />
-                    <span>Copiar UID</span>
-                  </>
-                )}
-              </button>
-            </div>
-            <code className="block text-xs font-mono break-all text-[#1A1614]">
-              {user.uid}
-            </code>
-          </div>
+          {needsFirstSetup ? (
+            <form onSubmit={handleFirstSetup} className="mt-6 space-y-4">
+              <div>
+                <label htmlFor="setup-pass" className="block text-xs font-semibold text-[#1A1614] mb-1.5">
+                  Nova senha
+                </label>
+                <input
+                  id="setup-pass"
+                  type="password"
+                  required
+                  autoFocus
+                  minLength={4}
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder="Mínimo 4 caracteres"
+                  className="w-full px-3.5 py-2.5 text-sm bg-[#FAF6F0] border border-[#D9CEBE] rounded-lg focus:outline-none focus:border-[#C83228]"
+                />
+              </div>
 
-          <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
-            <button
-              type="button"
-              onClick={onNavigateHome}
-              className="px-4 py-2.5 text-sm font-semibold border border-[#D9CEBE] rounded-lg hover:bg-[#F3ECE1] cursor-pointer"
-            >
-              Ver site público
-            </button>
-            <button
-              type="button"
-              onClick={() => void signOut(auth)}
-              className="inline-flex items-center gap-1.5 px-4 py-2.5 text-sm font-semibold text-[#C83228] hover:bg-[#C83228]/10 rounded-lg cursor-pointer"
-            >
-              <LogOut className="w-4 h-4" aria-hidden="true" />
-              <span>Sair da conta</span>
-            </button>
-          </div>
+              <div>
+                <label htmlFor="setup-pass-confirm" className="block text-xs font-semibold text-[#1A1614] mb-1.5">
+                  Confirmar senha
+                </label>
+                <input
+                  id="setup-pass-confirm"
+                  type="password"
+                  required
+                  minLength={4}
+                  value={confirmPassword}
+                  onChange={(e) => setConfirmPassword(e.target.value)}
+                  placeholder="Repita a senha"
+                  className="w-full px-3.5 py-2.5 text-sm bg-[#FAF6F0] border border-[#D9CEBE] rounded-lg focus:outline-none focus:border-[#C83228]"
+                />
+              </div>
+
+              {loginError && (
+                <div
+                  role="alert"
+                  className="p-3 rounded-lg bg-[#C83228]/10 border border-[#C83228]/30 text-xs text-[#9E1F17] leading-relaxed"
+                >
+                  {loginError}
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={submittingAuth}
+                className="w-full py-3 px-4 min-h-[44px] bg-[#C83228] hover:bg-[#A8251C] disabled:opacity-60 text-white text-sm font-semibold rounded-lg transition-colors cursor-pointer"
+              >
+                {submittingAuth ? 'Salvando...' : 'Salvar senha e entrar'}
+              </button>
+            </form>
+          ) : (
+            <form onSubmit={handleLogin} className="mt-6 space-y-4">
+              <div>
+                <label htmlFor="admin-pass" className="block text-xs font-semibold text-[#1A1614] mb-1.5">
+                  Senha
+                </label>
+                <input
+                  id="admin-pass"
+                  type="password"
+                  required
+                  autoFocus
+                  autoComplete="current-password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder="••••••••"
+                  className="w-full px-3.5 py-2.5 text-sm bg-[#FAF6F0] border border-[#D9CEBE] rounded-lg focus:outline-none focus:border-[#C83228]"
+                />
+              </div>
+
+              {loginError && (
+                <div
+                  role="alert"
+                  className="p-3 rounded-lg bg-[#C83228]/10 border border-[#C83228]/30 text-xs text-[#9E1F17] leading-relaxed"
+                >
+                  {loginError}
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={submittingAuth}
+                className="w-full py-3 px-4 min-h-[44px] bg-[#C83228] hover:bg-[#A8251C] disabled:opacity-60 text-white text-sm font-semibold rounded-lg transition-colors cursor-pointer"
+              >
+                {submittingAuth ? 'Entrando...' : 'Entrar'}
+              </button>
+            </form>
+          )}
         </div>
       </div>
     );
@@ -721,7 +605,7 @@ export function AdminPage({
     <div className="min-h-screen bg-[#FAF6F0] text-[#1A1614] flex flex-col">
       {/* Top Admin Bar */}
       <header className="bg-[#FFFDF9] border-b border-[#E5DDD0] sticky top-0 z-30">
-        <div className="max-w-6xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
+        <div className="max-w-5xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
           <div className="flex items-center gap-4 min-w-0">
             <button
               type="button"
@@ -729,7 +613,7 @@ export function AdminPage({
               className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#524942] hover:text-[#1A1614] whitespace-nowrap shrink-0 cursor-pointer"
             >
               <ArrowLeft className="w-4 h-4" aria-hidden="true" />
-              <span>Site público</span>
+              <span>Ver cardápio</span>
             </button>
             <span className="text-[#D9CEBE]" aria-hidden="true">/</span>
             <h1 className="font-display text-lg font-bold text-[#1A1614] truncate">
@@ -737,22 +621,24 @@ export function AdminPage({
             </h1>
           </div>
 
-          <div className="flex items-center gap-3 shrink-0">
-            <span className="hidden sm:inline text-xs text-[#655B54]">{user.email}</span>
-            <button
-              type="button"
-              onClick={() => void signOut(auth)}
-              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold border border-[#D9CEBE] rounded-lg hover:bg-[#F3ECE1] transition-colors cursor-pointer"
-            >
-              <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>Sair</span>
-            </button>
-          </div>
+          <button
+            type="button"
+            onClick={() => onAuthTokenChange(null)}
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold border border-[#D9CEBE] rounded-lg hover:bg-[#F3ECE1] transition-colors cursor-pointer shrink-0"
+          >
+            <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>Sair</span>
+          </button>
         </div>
       </header>
 
-      <main className="max-w-6xl w-full mx-auto px-4 sm:px-6 py-8 flex-1 space-y-6">
-        {/* Feedback Banner */}
+      <main className="max-w-5xl w-full mx-auto px-4 sm:px-6 py-8 flex-1 space-y-6">
+        {!storageReady && (
+          <div className="p-4 rounded-xl bg-[#C83228]/10 border border-[#C83228]/30 text-xs text-[#9E1F17] leading-relaxed">
+            Para salvar alterações no Cloudflare Pages, vincule um KV Namespace com o nome <code className="font-mono font-semibold">MENU_KV</code> em <strong>Settings → Functions → KV namespace bindings</strong>.
+          </div>
+        )}
+
         {feedback && (
           <div
             role="status"
@@ -763,29 +649,6 @@ export function AdminPage({
             }`}
           >
             {feedback.text}
-          </div>
-        )}
-
-        {/* Demo Seeder Banner when tenant catalog in Firestore is still empty */}
-        {isUsingDemoCatalog && (
-          <div className="bg-[#FFFDF9] border border-[#D9CEBE] rounded-xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-            <div>
-              <h2 className="font-display text-base font-bold text-[#1A1614] flex items-center gap-2">
-                <Sparkles className="w-4 h-4 text-[#C83228]" aria-hidden="true" />
-                <span>Seu cardápio no Firestore ainda está vazio</span>
-              </h2>
-              <p className="mt-1 text-xs text-[#655B54]">
-                O site público está exibindo os itens demonstrativos da FORNO 27. Você pode importá-los para o Firestore com 1 clique e editá-los livremente.
-              </p>
-            </div>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void handleSeedDemo()}
-              className="px-4 py-2.5 bg-[#C83228] hover:bg-[#A8251C] disabled:opacity-50 text-white text-xs font-semibold rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              {busy ? 'Importando...' : 'Importar cardápio FORNO 27'}
-            </button>
           </div>
         )}
 
@@ -832,18 +695,29 @@ export function AdminPage({
               <div>
                 <h2 className="font-display text-2xl font-bold">Produtos do cardápio</h2>
                 <p className="text-xs text-[#655B54]">
-                  Adicione sabores, ajuste preços, altere URLs de imagem ou pause itens esgotados.
+                  Adicione sabores, ajuste preços, altere fotos por URL ou pause itens esgotados.
                 </p>
               </div>
-              <button
-                type="button"
-                disabled={isUsingDemoCatalog || sortedCategories.length === 0}
-                onClick={openNewProductForm}
-                className="inline-flex items-center justify-center gap-2 px-4 py-2.5 min-h-[44px] bg-[#C83228] hover:bg-[#A8251C] disabled:bg-[#D9CEBE] disabled:text-[#655B54] text-white text-sm font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:cursor-not-allowed"
-              >
-                <Plus className="w-4 h-4" aria-hidden="true" />
-                <span>Novo produto</span>
-              </button>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleRestoreDemo()}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2.5 min-h-[44px] border border-[#D9CEBE] bg-[#FFFDF9] hover:bg-[#F3ECE1] text-xs font-semibold rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Restaurar modelo</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={sortedCategories.length === 0}
+                  onClick={openNewProductForm}
+                  className="inline-flex items-center justify-center gap-2 px-4 py-2.5 min-h-[44px] bg-[#C83228] hover:bg-[#A8251C] disabled:bg-[#D9CEBE] disabled:text-[#655B54] text-white text-sm font-semibold rounded-lg transition-colors whitespace-nowrap cursor-pointer disabled:cursor-not-allowed"
+                >
+                  <Plus className="w-4 h-4" aria-hidden="true" />
+                  <span>Novo produto</span>
+                </button>
+              </div>
             </div>
 
             {showProductForm && (
@@ -992,7 +866,7 @@ export function AdminPage({
                       onChange={(e) => setProdAvailable(e.target.checked)}
                       className="w-4 h-4 accent-[#C83228]"
                     />
-                    <span>Disponível para pedidos</span>
+                    <span>Disponível no cardápio</span>
                   </label>
 
                   <label className="inline-flex items-center gap-2 text-sm cursor-pointer">
@@ -1065,7 +939,7 @@ export function AdminPage({
                     <div className="flex flex-wrap items-center gap-2 shrink-0">
                       <button
                         type="button"
-                        disabled={busy || isUsingDemoCatalog}
+                        disabled={busy}
                         onClick={() => void handleToggleAvailability(product)}
                         className={`px-3 py-1.5 min-h-[36px] text-xs font-semibold rounded-lg border transition-colors cursor-pointer disabled:opacity-50 ${
                           product.available
@@ -1078,10 +952,9 @@ export function AdminPage({
 
                       <button
                         type="button"
-                        disabled={isUsingDemoCatalog}
                         onClick={() => openEditProductForm(product)}
                         aria-label={`Editar ${product.name}`}
-                        className="inline-flex items-center gap-1 px-3 py-1.5 min-h-[36px] text-xs font-semibold border border-[#D9CEBE] rounded-lg hover:bg-[#F3ECE1] disabled:opacity-50 cursor-pointer"
+                        className="inline-flex items-center gap-1 px-3 py-1.5 min-h-[36px] text-xs font-semibold border border-[#D9CEBE] rounded-lg hover:bg-[#F3ECE1] cursor-pointer"
                       >
                         <Edit3 className="w-3.5 h-3.5" aria-hidden="true" />
                         <span>Editar</span>
@@ -1108,10 +981,9 @@ export function AdminPage({
                       ) : (
                         <button
                           type="button"
-                          disabled={isUsingDemoCatalog}
                           onClick={() => setConfirmDeleteProdId(product.id)}
                           aria-label={`Excluir ${product.name}`}
-                          className="p-2 min-h-[36px] text-[#655B54] hover:text-[#C83228] border border-transparent hover:border-[#E5DDD0] rounded-lg disabled:opacity-40 cursor-pointer"
+                          className="p-2 min-h-[36px] text-[#655B54] hover:text-[#C83228] border border-transparent hover:border-[#E5DDD0] rounded-lg cursor-pointer"
                         >
                           <Trash2 className="w-4 h-4" aria-hidden="true" />
                         </button>
@@ -1136,9 +1008,8 @@ export function AdminPage({
               </div>
               <button
                 type="button"
-                disabled={isUsingDemoCatalog}
                 onClick={openNewCatForm}
-                className="inline-flex items-center justify-center gap-2 px-4 py-2.5 min-h-[44px] bg-[#C83228] hover:bg-[#A8251C] disabled:bg-[#D9CEBE] disabled:text-[#655B54] text-white text-sm font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:cursor-not-allowed"
+                className="inline-flex items-center justify-center gap-2 px-4 py-2.5 min-h-[44px] bg-[#C83228] hover:bg-[#A8251C] text-white text-sm font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <Plus className="w-4 h-4" aria-hidden="true" />
                 <span>Nova categoria</span>
@@ -1260,9 +1131,8 @@ export function AdminPage({
                     <div className="flex items-center gap-2 shrink-0">
                       <button
                         type="button"
-                        disabled={isUsingDemoCatalog}
                         onClick={() => openEditCatForm(cat)}
-                        className="inline-flex items-center gap-1 px-3 py-1.5 min-h-[36px] text-xs font-semibold border border-[#D9CEBE] rounded-lg hover:bg-[#F3ECE1] disabled:opacity-50 cursor-pointer"
+                        className="inline-flex items-center gap-1 px-3 py-1.5 min-h-[36px] text-xs font-semibold border border-[#D9CEBE] rounded-lg hover:bg-[#F3ECE1] cursor-pointer"
                       >
                         <Edit3 className="w-3.5 h-3.5" aria-hidden="true" />
                         <span>Editar</span>
@@ -1293,10 +1163,9 @@ export function AdminPage({
                       ) : (
                         <button
                           type="button"
-                          disabled={isUsingDemoCatalog}
                           onClick={() => setConfirmDeleteCatId(cat.id)}
                           aria-label={`Excluir categoria ${cat.name}`}
-                          className="p-2 min-h-[36px] text-[#655B54] hover:text-[#C83228] rounded-lg disabled:opacity-40 cursor-pointer"
+                          className="p-2 min-h-[36px] text-[#655B54] hover:text-[#C83228] rounded-lg cursor-pointer"
                         >
                           <Trash2 className="w-4 h-4" aria-hidden="true" />
                         </button>
@@ -1311,162 +1180,59 @@ export function AdminPage({
 
         {/* TAB: CONFIGURAÇÕES */}
         {activeTab === 'configuracoes' && (
-          <section className="max-w-3xl space-y-6">
+          <section className="max-w-2xl space-y-6">
             <div>
-              <h2 className="font-display text-2xl font-bold">Configurações do estabelecimento</h2>
+              <h2 className="font-display text-2xl font-bold">Configurações do cardápio</h2>
               <p className="text-xs text-[#655B54]">
-                Atualize os dados exibidos no site público e o número de WhatsApp que recebe os pedidos.
+                Atualize o nome, logotipo e horário exibidos no topo do cardápio público.
               </p>
             </div>
 
             <form
               onSubmit={handleSaveSettings}
-              className="bg-[#FFFDF9] border border-[#E5DDD0] rounded-xl p-6 space-y-5"
+              className="bg-[#FFFDF9] border border-[#E5DDD0] rounded-xl p-6 space-y-4"
             >
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pb-4 border-b border-[#EFE7DA] text-xs text-[#655B54]">
-                <div>
-                  <span className="font-semibold text-[#1A1614] block">Identificador (Tenant ID)</span>
-                  <span className="font-mono">{tenant.id}</span>
-                </div>
-                <div>
-                  <span className="font-semibold text-[#1A1614] block">UID do Administrador (somente leitura)</span>
-                  <span className="font-mono break-all">{tenant.adminUid}</span>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div>
-                  <label htmlFor="s-name" className="block text-xs font-semibold mb-1">
-                    Nome da pizzaria *
-                  </label>
-                  <input
-                    id="s-name"
-                    type="text"
-                    required
-                    maxLength={100}
-                    value={setName}
-                    onChange={(e) => setSetName(e.target.value)}
-                    className="w-full px-3 py-2.5 text-sm bg-[#FAF6F0] border border-[#D9CEBE] rounded-lg focus:outline-none focus:border-[#C83228]"
-                  />
-                </div>
-
-                <div>
-                  <label htmlFor="s-whatsapp" className="block text-xs font-semibold mb-1">
-                    WhatsApp (com DDI e DDD) *
-                  </label>
-                  <input
-                    id="s-whatsapp"
-                    type="text"
-                    required
-                    maxLength={25}
-                    value={setWhatsapp}
-                    onChange={(e) => setSetWhatsapp(e.target.value)}
-                    placeholder="5511999990027"
-                    className="w-full px-3 py-2.5 text-sm bg-[#FAF6F0] border border-[#D9CEBE] rounded-lg tabular-nums focus:outline-none focus:border-[#C83228]"
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div>
-                  <label htmlFor="s-logo" className="block text-xs font-semibold mb-1">
-                    URL do logotipo (opcional)
-                  </label>
-                  <input
-                    id="s-logo"
-                    type="text"
-                    maxLength={500}
-                    value={setLogoUrl}
-                    onChange={(e) => setSetLogoUrl(e.target.value)}
-                    placeholder="https://..."
-                    className="w-full px-3 py-2.5 text-sm bg-[#FAF6F0] border border-[#D9CEBE] rounded-lg focus:outline-none focus:border-[#C83228]"
-                  />
-                </div>
-
-                <div>
-                  <label htmlFor="s-insta" className="block text-xs font-semibold mb-1">
-                    Instagram
-                  </label>
-                  <input
-                    id="s-insta"
-                    type="text"
-                    maxLength={100}
-                    value={setInstagram}
-                    onChange={(e) => setSetInstagram(e.target.value)}
-                    placeholder="@forno27pizza"
-                    className="w-full px-3 py-2.5 text-sm bg-[#FAF6F0] border border-[#D9CEBE] rounded-lg focus:outline-none focus:border-[#C83228]"
-                  />
-                </div>
+              <div>
+                <label htmlFor="s-name" className="block text-xs font-semibold mb-1">
+                  Nome da pizzaria *
+                </label>
+                <input
+                  id="s-name"
+                  type="text"
+                  required
+                  maxLength={100}
+                  value={setName}
+                  onChange={(e) => setSetName(e.target.value)}
+                  className="w-full px-3 py-2.5 text-sm bg-[#FAF6F0] border border-[#D9CEBE] rounded-lg focus:outline-none focus:border-[#C83228]"
+                />
               </div>
 
               <div>
-                <label htmlFor="s-address" className="block text-xs font-semibold mb-1">
-                  Endereço completo *
+                <label htmlFor="s-logo" className="block text-xs font-semibold mb-1">
+                  URL do logotipo (opcional)
                 </label>
                 <input
-                  id="s-address"
+                  id="s-logo"
                   type="text"
-                  required
-                  maxLength={220}
-                  value={setAddress}
-                  onChange={(e) => setSetAddress(e.target.value)}
+                  maxLength={500}
+                  value={setLogoUrl}
+                  onChange={(e) => setSetLogoUrl(e.target.value)}
+                  placeholder="https://..."
                   className="w-full px-3 py-2.5 text-sm bg-[#FAF6F0] border border-[#D9CEBE] rounded-lg focus:outline-none focus:border-[#C83228]"
                 />
               </div>
 
               <div>
                 <label htmlFor="s-hours" className="block text-xs font-semibold mb-1">
-                  Horários de funcionamento *
+                  Horário de funcionamento
                 </label>
                 <input
                   id="s-hours"
                   type="text"
-                  required
                   maxLength={220}
                   value={setHours}
                   onChange={(e) => setSetHours(e.target.value)}
-                  className="w-full px-3 py-2.5 text-sm bg-[#FAF6F0] border border-[#D9CEBE] rounded-lg focus:outline-none focus:border-[#C83228]"
-                />
-              </div>
-
-              <div>
-                <label htmlFor="s-delivery" className="block text-xs font-semibold mb-1">
-                  Informações de entrega
-                </label>
-                <textarea
-                  id="s-delivery"
-                  rows={2}
-                  maxLength={320}
-                  value={setDeliveryInfo}
-                  onChange={(e) => setSetDeliveryInfo(e.target.value)}
-                  className="w-full px-3 py-2.5 text-sm bg-[#FAF6F0] border border-[#D9CEBE] rounded-lg focus:outline-none focus:border-[#C83228]"
-                />
-              </div>
-
-              <div>
-                <label htmlFor="s-about-title" className="block text-xs font-semibold mb-1">
-                  Título da seção Sobre
-                </label>
-                <input
-                  id="s-about-title"
-                  type="text"
-                  maxLength={140}
-                  value={setAboutTitle}
-                  onChange={(e) => setSetAboutTitle(e.target.value)}
-                  className="w-full px-3 py-2.5 text-sm bg-[#FAF6F0] border border-[#D9CEBE] rounded-lg focus:outline-none focus:border-[#C83228]"
-                />
-              </div>
-
-              <div>
-                <label htmlFor="s-about-text" className="block text-xs font-semibold mb-1">
-                  História da pizzaria
-                </label>
-                <textarea
-                  id="s-about-text"
-                  rows={4}
-                  maxLength={1500}
-                  value={setAboutText}
-                  onChange={(e) => setSetAboutText(e.target.value)}
+                  placeholder="Terça a Domingo · 18h às 23h30"
                   className="w-full px-3 py-2.5 text-sm bg-[#FAF6F0] border border-[#D9CEBE] rounded-lg focus:outline-none focus:border-[#C83228]"
                 />
               </div>
@@ -1490,7 +1256,7 @@ export function AdminPage({
             <div>
               <h2 className="font-display text-2xl font-bold">QR Code do cardápio</h2>
               <p className="text-xs text-[#655B54]">
-                Gere e baixe em PNG para imprimir em mesas, caixas de pizza, balcão ou cartões.
+                Gere e baixe em PNG para imprimir em mesas, balcão ou caixas de pizza.
               </p>
             </div>
 
